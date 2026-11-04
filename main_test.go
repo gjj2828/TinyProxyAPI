@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -114,10 +115,17 @@ func TestApplyLimits_SyncsRPMToRegistry(t *testing.T) {
 	applyLimits(cfg, reg)
 
 	// p 的上限是 1：第二次申请应当排队。
-	if _, err := reg.Acquire(context.Background(), "p", 1); err != nil {
+	//
+	// 探测用的 rpm 故意与配置里的 p.RPM 不同（999 vs 1）：
+	// Registry.Acquire 在限流器已存在时忽略传入的 rpm，只有在限流器
+	// 不存在时才用传入的 rpm 创建。若 applyLimits 没有把上限推进去，
+	// 限流器就不会存在，Acquire 会拿 999 建限流器，第二次申请便不会排队，
+	// 测试因此能区分「上限真的被推入注册表」与「applyLimits 是空实现」。
+	const probeRPM = 999
+	if _, err := reg.Acquire(context.Background(), "p", probeRPM); err != nil {
 		t.Fatal(err)
 	}
-	res, err := reg.Acquire(context.Background(), "p", 1)
+	res, err := reg.Acquire(context.Background(), "p", probeRPM)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,7 +134,80 @@ func TestApplyLimits_SyncsRPMToRegistry(t *testing.T) {
 	}
 }
 
-func TestApplyLimits_KeepsWindowHistoryAcrossReload(t *testing.T) {
+// 平台被删掉 rpm 配置（上限变 0）时，已排队的请求必须立刻放行，
+// 而不是等到窗口滑出才自然放行——否则用户改一次配置就能让一批请求
+// 同时涌向上游，等于绕过限流。
+func TestApplyLimits_ZeroRPMReleasesQueuedRequests(t *testing.T) {
+	cfg := &config.Config{
+		Platforms: map[string]config.Platform{
+			"p": {BaseURL: "http://127.0.0.1:1", APIKey: "sk-x", RPM: 1},
+		},
+	}
+	// 窗口 2s：给「立刻放行」留出明确的时间上限（500ms），
+	// 同时让「自然滑出放行」（约 2s）明显更慢，二者可以区分。
+	reg := limiter.NewRegistry(2 * time.Second)
+	applyLimits(cfg, reg)
+
+	// 第一个请求占掉额度。
+	if _, err := reg.Acquire(context.Background(), "p", 1); err != nil {
+		t.Fatal(err)
+	}
+
+	// 第二个请求应当排队等待。
+	type acquireResult struct {
+		res limiter.Result
+		err error
+	}
+	ch := make(chan acquireResult, 1)
+	go func() {
+		res, err := reg.Acquire(context.Background(), "p", 1)
+		ch <- acquireResult{res: res, err: err}
+	}()
+
+	// 等它真的进入等待队列。
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if _, queueLen := reg.Stats("p"); queueLen == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("第二个请求没有进入排队状态")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// 用户把 rpm 配置删掉：上限变成 0。
+	zeroCfg := &config.Config{
+		Platforms: map[string]config.Platform{
+			"p": {BaseURL: "http://127.0.0.1:1", APIKey: "sk-x"},
+		},
+	}
+	start := time.Now()
+	applyLimits(zeroCfg, reg)
+
+	select {
+	case got := <-ch:
+		if got.err != nil {
+			t.Fatal(got.err)
+		}
+		if !got.res.Waited {
+			t.Error("被立刻放行的请求应标记为发生过排队")
+		}
+		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+			t.Errorf("上限改为 0 后排队中的请求应立刻放行，实际耗时 %s", elapsed)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("上限改为 0 后排队中的请求没有被放行")
+	}
+}
+
+// 走完整的重载路径（applyReload：同步上限 + 替换 matcher），
+// 断言同一个注册表里的窗口历史不会因为重载而清零。
+//
+// 这一条守的是 main.go 层面的不变量：热重载路径必须复用启动时创建的那
+// 个注册表。若重载时新建注册表，窗口内已用的配额会被清零，用户改一次
+// 配置就能让一批请求同时涌向上游，等于绕过限流。
+func TestApplyReload_KeepsWindowHistoryAcrossReload(t *testing.T) {
 	cfg := &config.Config{
 		Platforms: map[string]config.Platform{
 			"p": {BaseURL: "http://127.0.0.1:1", APIKey: "sk-x", RPM: 1},
@@ -136,14 +217,33 @@ func TestApplyLimits_KeepsWindowHistoryAcrossReload(t *testing.T) {
 	// 200ms 窗口要求 Acquire 与 Stats 之间不发生超过 200ms 的停顿，
 	// 在负载高的机器上会偶发失败。窗口只影响统计口径，不影响被验证的语义。
 	reg := limiter.NewRegistry(2 * time.Second)
+	h := handler.NewProxyHandler(matcher.NewMatcher(cfg), reg)
 	applyLimits(cfg, reg)
 	if _, err := reg.Acquire(context.Background(), "p", 1); err != nil {
 		t.Fatal(err)
 	}
-	// 模拟热重载：同一份配置再推一次。
-	applyLimits(cfg, reg)
+	// 连续走两次重载路径（与 main.go 的热重载 goroutine 走同一条代码路径）。
+	applyReload(cfg, reg, h)
+	applyReload(cfg, reg, h)
 	count, _ := reg.Stats("p")
 	if count != 1 {
 		t.Errorf("重载后窗口历史应保留，期望 1 实际 %d", count)
+	}
+}
+
+// 限流器注册表必须在启动时创建一次，热重载路径不得重建它：
+// 重建会让窗口内已用的配额被清零，用户改一次配置就能让一批请求
+// 同时涌向上游，等于绕过限流。
+//
+// 这条不变量无法用「注册表由外部传入」的单元测试表达
+// （指针是外部给的，applyLimits/applyReload 拿不到重建的机会），
+// 因此这里做一次源码级断言，锁住 main.go 里的唯一创建点。
+func TestRegistryCreatedOnlyOnceInMain(t *testing.T) {
+	src, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatalf("读取 main.go 失败: %v", err)
+	}
+	if n := strings.Count(string(src), "limiter.NewRegistry("); n != 1 {
+		t.Errorf("main.go 中 limiter.NewRegistry 调用点应恰好为 1，实际 %d", n)
 	}
 }

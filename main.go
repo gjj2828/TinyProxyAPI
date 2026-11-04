@@ -94,6 +94,19 @@ func applyLimits(cfg *config.Config, reg *limiter.Registry) {
 	reg.SetLimits(limits)
 }
 
+// applyReload 执行一次配置热重载：同步各平台的 rpm 上限并替换 matcher。
+//
+// 注册表由调用方持有并跨重载复用（这里绝不重建），因此同一 platform id
+// 的限流器始终是同一个，窗口内已用的配额不会因为改配置而清零——
+// 否则用户改一次配置就能让一批请求同时涌向上游，等于绕过限流。
+//
+// 顺序固定为先同步上限、再替换 matcher：这样在 matcher 换掉之前，
+// 上限已经是最新的。
+func applyReload(newCfg *config.Config, reg *limiter.Registry, h *handler.ProxyHandler) {
+	applyLimits(newCfg, reg)
+	h.Update(matcher.NewMatcher(newCfg))
+}
+
 // toggleLogWindow 切换日志窗口可见性，并同步托盘菜单勾选状态。
 // 菜单"显示日志"项与双击托盘共用这一份逻辑。
 func toggleLogWindow() {
@@ -295,12 +308,11 @@ func main() {
 				log.Printf("failed to reload config: %v", err)
 				continue
 			}
-			// 同步各平台的 rpm 上限；注册表本身不重建，窗口历史得以保留。
-			applyLimits(newCfg, registry)
-			// 复用现有 handler，仅原子替换其 matcher 指针。
+			// 复用现有 handler 与注册表：仅同步 rpm 上限并原子替换 matcher 指针。
 			// 这样 HTTP server 持有的 handler 永远不变，但 ServeHTTP
-			// 内部每次都会 Load 最新 matcher，新请求立即走新配置。
-			h.Update(matcher.NewMatcher(newCfg))
+			// 内部每次都会 Load 最新 matcher，新请求立即走新配置；
+			// 注册表不重建，因此窗口历史（已用配额）得以保留。
+			applyReload(newCfg, registry, h)
 			conf = newCfg
 			log.Println("config reloaded successfully")
 		}
