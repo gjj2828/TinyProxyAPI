@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -596,6 +597,229 @@ func TestProxyHandler_LocalAuthFailureDoesNotConsumeQuota(t *testing.T) {
 	case <-arrivals:
 	case <-time.After(time.Second):
 		t.Fatal("上游未收到请求")
+	}
+}
+
+// quotaTestWindow 是「本地错误路径 / 上游错误路径」这批测试使用的滚动窗口长度。
+// 取 300ms 是为了不因调度抖动而假失败：窗口太短时，一次 GC 停顿就可能让
+// 窗口计数滑出窗口，断言便不再反映真实语义。
+const quotaTestWindow = 300 * time.Millisecond
+
+// newQuotaTestHandler 构造一个带限流注册表的 handler，以及一个统计上游收到
+// 多少请求的上游桩（upstreamStatus 是上游桩返回的状态码）。
+// build 拿到上游地址后返回配置，测试据此设置各平台的 rpm。
+func newQuotaTestHandler(t *testing.T, upstreamStatus int, build func(baseURL string) *config.Config) (*ProxyHandler, *atomic.Int64) {
+	t.Helper()
+	var hits atomic.Int64
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(upstreamStatus)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	t.Cleanup(upstream.Close)
+
+	cfg := build(upstream.URL)
+	registry := limiter.NewRegistry(quotaTestWindow)
+	limits := make(map[string]int, len(cfg.Platforms))
+	for id, p := range cfg.Platforms {
+		limits[id] = p.RPM
+	}
+	registry.SetLimits(limits)
+	return NewProxyHandler(matcher.NewMatcher(cfg), registry), &hits
+}
+
+// TestProxyHandler_LocalRoutingErrorDoesNotConsumeQuota 验证本地直接失败的 404
+//（模型未配置 / 平台不存在）不消耗配额：请求根本没发往上游，
+// 也就没有理由占掉一个 RPM 名额。
+func TestProxyHandler_LocalRoutingErrorDoesNotConsumeQuota(t *testing.T) {
+	log.SetOutput(io.Discard)
+	defer log.SetOutput(os.Stderr)
+
+	cases := []struct {
+		name     string
+		badModel string
+		wantMsg  string
+		build    func(baseURL string) *config.Config
+	}{
+		{
+			name:     "model_not_configured",
+			badModel: "not-configured",
+			wantMsg:  "model not configured",
+			build: func(baseURL string) *config.Config {
+				return &config.Config{
+					AllowedKeys: []string{"client-key"},
+					// 没有 [default].platform：未配置的模型直接 404。
+					Platforms: map[string]config.Platform{
+						"up": {BaseURL: baseURL, APIKey: "sk-upstream", RPM: 1},
+					},
+					Models: map[string]string{"ok-model": "up"},
+				}
+			},
+		},
+		{
+			name:     "platform_not_found",
+			badModel: "model-a",
+			wantMsg:  "platform not found",
+			build: func(baseURL string) *config.Config {
+				return &config.Config{
+					AllowedKeys: []string{"client-key"},
+					Default:     config.DefaultConfig{Platform: "up"},
+					Platforms: map[string]config.Platform{
+						"up": {BaseURL: baseURL, APIKey: "sk-upstream", RPM: 1},
+					},
+					// model-a 指向一个不存在的平台 → 404。
+					Models: map[string]string{"ok-model": "up", "model-a": "gone"},
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h, hits := newQuotaTestHandler(t, http.StatusOK, tc.build)
+
+			bad := newAuthorizedRequest("/v1/responses", tc.badModel)
+			badResp := httptest.NewRecorder()
+			h.ServeHTTP(badResp, bad)
+			if badResp.Code != http.StatusNotFound {
+				t.Fatalf("期望 404，实际 %d (%s)", badResp.Code, badResp.Body.String())
+			}
+			if !strings.Contains(badResp.Body.String(), tc.wantMsg) {
+				t.Errorf("响应体应包含 %q，实际：%s", tc.wantMsg, badResp.Body.String())
+			}
+			if n := hits.Load(); n != 0 {
+				t.Errorf("本地 404 的请求不应发往上游，实际收到 %d 个", n)
+			}
+
+			count, queue := h.limiters.Stats("up")
+			if count != 0 {
+				t.Errorf("本地 404 的请求不应消耗配额，窗口计数期望 0，实际 %d", count)
+			}
+			if queue != 0 {
+				t.Errorf("本地 404 的请求不应排队，等待队列期望 0，实际 %d", queue)
+			}
+
+			// 配额没被吃掉：紧接着的正常请求应当立刻放行。
+			start := time.Now()
+			ok := newAuthorizedRequest("/v1/responses", "ok-model")
+			okResp := httptest.NewRecorder()
+			h.ServeHTTP(okResp, ok)
+			elapsed := time.Since(start)
+			if okResp.Code != http.StatusOK {
+				t.Fatalf("期望 200，实际 %d", okResp.Code)
+			}
+			if elapsed > quotaTestWindow/2 {
+				t.Errorf("本地 404 的请求不应消耗配额，后续请求却被延迟了 %v", elapsed)
+			}
+			if n := hits.Load(); n != 1 {
+				t.Errorf("上游应只收到 1 个请求，实际 %d", n)
+			}
+		})
+	}
+}
+
+// TestProxyHandler_InvalidBodyDoesNotConsumeQuota 验证 body 解析失败（400）
+// 不消耗配额：请求根本没发往上游。
+func TestProxyHandler_InvalidBodyDoesNotConsumeQuota(t *testing.T) {
+	log.SetOutput(io.Discard)
+	defer log.SetOutput(os.Stderr)
+
+	h, hits := newQuotaTestHandler(t, http.StatusOK, func(baseURL string) *config.Config {
+		return &config.Config{
+			AllowedKeys: []string{"client-key"},
+			Default:     config.DefaultConfig{Platform: "up"},
+			Platforms: map[string]config.Platform{
+				"up": {BaseURL: baseURL, APIKey: "sk-upstream", RPM: 1},
+			},
+			Models: map[string]string{"ok-model": "up"},
+		}
+	})
+
+	bad := httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewBufferString(`{invalid json`))
+	bad.Header.Set("Content-Type", "application/json")
+	bad.Header.Set("Authorization", "Bearer client-key")
+	badResp := httptest.NewRecorder()
+	h.ServeHTTP(badResp, bad)
+	if badResp.Code != http.StatusBadRequest {
+		t.Fatalf("期望 400，实际 %d (%s)", badResp.Code, badResp.Body.String())
+	}
+	if n := hits.Load(); n != 0 {
+		t.Errorf("本地 400 的请求不应发往上游，实际收到 %d 个", n)
+	}
+
+	count, queue := h.limiters.Stats("up")
+	if count != 0 {
+		t.Errorf("本地 400 的请求不应消耗配额，窗口计数期望 0，实际 %d", count)
+	}
+	if queue != 0 {
+		t.Errorf("本地 400 的请求不应排队，等待队列期望 0，实际 %d", queue)
+	}
+
+	// 配额没被吃掉：紧接着的正常请求应当立刻放行。
+	start := time.Now()
+	ok := newAuthorizedRequest("/v1/responses", "ok-model")
+	okResp := httptest.NewRecorder()
+	h.ServeHTTP(okResp, ok)
+	elapsed := time.Since(start)
+	if okResp.Code != http.StatusOK {
+		t.Fatalf("期望 200，实际 %d", okResp.Code)
+	}
+	if elapsed > quotaTestWindow/2 {
+		t.Errorf("本地 400 的请求不应消耗配额，后续请求却被延迟了 %v", elapsed)
+	}
+	if n := hits.Load(); n != 1 {
+		t.Errorf("上游应只收到 1 个请求，实际 %d", n)
+	}
+}
+
+// TestProxyHandler_UpstreamErrorConsumesQuota 验证放行到上游之后，
+// 即使上游返回 5xx，这个请求也已经发出去了，仍然计入配额。
+func TestProxyHandler_UpstreamErrorConsumesQuota(t *testing.T) {
+	log.SetOutput(io.Discard)
+	defer log.SetOutput(os.Stderr)
+
+	h, hits := newQuotaTestHandler(t, http.StatusInternalServerError, func(baseURL string) *config.Config {
+		return &config.Config{
+			AllowedKeys: []string{"client-key"},
+			Platforms: map[string]config.Platform{
+				"up": {BaseURL: baseURL, APIKey: "sk-upstream", RPM: 1},
+			},
+			Models: map[string]string{"ok-model": "up"},
+		}
+	})
+
+	first := newAuthorizedRequest("/v1/responses", "ok-model")
+	firstResp := httptest.NewRecorder()
+	h.ServeHTTP(firstResp, first)
+	if firstResp.Code != http.StatusInternalServerError {
+		t.Fatalf("上游的 500 应原样透传给客户端，期望 500，实际 %d", firstResp.Code)
+	}
+	if n := hits.Load(); n != 1 {
+		t.Fatalf("上游应收到 1 个请求，实际 %d", n)
+	}
+
+	count, queue := h.limiters.Stats("up")
+	if count != 1 {
+		t.Errorf("上游 5xx 也应计入配额，窗口计数期望 1，实际 %d", count)
+	}
+	if queue != 0 {
+		t.Errorf("第一个请求不应还在排队，等待队列期望 0，实际 %d", queue)
+	}
+
+	// 配额已被占掉：第二个请求必须排队等到窗口腾出空位。
+	start := time.Now()
+	second := newAuthorizedRequest("/v1/responses", "ok-model")
+	secondResp := httptest.NewRecorder()
+	h.ServeHTTP(secondResp, second)
+	elapsed := time.Since(start)
+	if secondResp.Code != http.StatusInternalServerError {
+		t.Fatalf("期望 500，实际 %d", secondResp.Code)
+	}
+	if elapsed < quotaTestWindow/2 {
+		t.Errorf("上游错误请求已占用配额，后续请求应排队等待，实际只延迟了 %v", elapsed)
+	}
+	if n := hits.Load(); n != 2 {
+		t.Errorf("上游应收到 2 个请求，实际 %d", n)
 	}
 }
 
