@@ -2,15 +2,29 @@
 package tray
 
 import (
+	"strings"
 	"unsafe"
 
 	"github.com/lxn/walk"
 	"github.com/lxn/win"
 )
 
+// toCRLF 把文本里的换行统一成 CRLF。
+//
+// 步骤固定为 CRLF → LF → CRLF：先把已有的 CRLF 与 lone CR 都归一成 LF，
+// 再统一换成 CRLF。直接对 LF 做替换会把 "\r\n" 变成 "\r\r\n"，
+// 多出来的那个 CR 会被控件吃掉，导致行数少一行。
+func toCRLF(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
+	return strings.ReplaceAll(s, "\n", "\r\n")
+}
+
 type LogWindow struct {
 	*walk.MainWindow
 	textEdit *walk.TextEdit
+	// appendSink 覆盖"写入控件"这一步，仅用于单测；nil 时走 textEdit.AppendText。
+	appendSink func(string)
 	// onHidden 在窗口"自我隐藏"时回调。关闭按钮的隐藏发生在本包内部的
 	// Closing 处理里，main.go 无从察觉；不回调的话托盘菜单的"显示日志"
 	// 勾选框会停留在已勾选状态。
@@ -81,7 +95,27 @@ func ShowLogWindow() (*LogWindow, error) {
 	return lw, nil
 }
 
+// AppendText 把文本追加到日志窗口末尾。
+//
+// 写入前统一把换行规范化为 CRLF：标准多行 EDIT 控件（walk.TextEdit 用的就是它）
+// 只把 CRLF 当作换行符，lone LF 不换行。Go 的 log 包每条记录结尾只带一个 LF，
+// 直接灌进去的话缓冲区内容是对的（复制出来能看到换行），但控件会把整段日志
+// 当成**一行**渲染，只在窗口宽度不够时才被迫折行——屏幕上就变成
+// "时间戳粘在上一行末尾"。规范化后每条日志各占一行。
+//
+// 写入动作经由 appendTo 注入，默认指向 textEdit.AppendText。
+// 抽出这一层是为了让单测能在不启动 walk 消息循环的前提下覆盖本方法
+// （walk 的窗口只能在消息循环启动后构造，见 logwindow_test.go 的说明）。
 func (lw *LogWindow) AppendText(text string) {
+	lw.appendTo(toCRLF(text))
+}
+
+// appendTo 把已规范化的文本写入控件。
+func (lw *LogWindow) appendTo(text string) {
+	if lw.appendSink != nil {
+		lw.appendSink(text)
+		return
+	}
 	lw.textEdit.AppendText(text)
 }
 
