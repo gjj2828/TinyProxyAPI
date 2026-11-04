@@ -40,8 +40,8 @@ addr = ":3178"
 platform = "openai"
 
 [platforms]
-# To enable rate limiting, add the rpm field to the platform (see the commented example below):
-# "openai" = { base_url = "https://api.openai.com", api_key = "sk-your-key", rpm = 60 }
+# To enable rate limiting, uncomment the example below and replace it with your own platform (do not reuse a platform name from above):
+# "my-platform" = { base_url = "https://api.openai.com", api_key = "sk-your-key", rpm = 60 }
 "openai" = { base_url = "https://api.openai.com", api_key = "sk-your-key" }
 "anthropic" = { base_url = "https://api.anthropic.com", api_key = "sk-ant-your-key" }
 
@@ -77,7 +77,7 @@ Adding an optional `rpm` (requests per minute) to a platform makes the proxy que
 - **Hot reload**: changes to `config.toml` take effect on save. Adjusting the limit never clears the already-used quota, so **lowering** it (but keeping it above 0) will not suddenly flood the upstream.
 - ⚠️ **Removing `rpm` (or setting it to 0) immediately releases every queued request for that platform and disables the limit**—that is precisely the operation most likely to flood the upstream, so use it with care.
 
-To enable the limit, add `rpm` to the platform configuration (or uncomment the `rpm` in the example); without it the platform is not limited at all:
+To enable the limit, add the `rpm` field to the platform configuration (see the example below); without it the platform is not limited at all:
 
 ```toml
 [platforms]

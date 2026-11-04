@@ -42,8 +42,8 @@ addr = ":3178"
 platform = "openai"
 
 [platforms]
-# 需要限流时，在平台配置里加上 rpm 字段（示例见下方注释）：
-# "openai" = { base_url = "https://api.openai.com", api_key = "sk-your-key", rpm = 60 }
+# 需要限流时，把下面这行示例取消注释并换成你自己的平台（平台名不要和上面的重名）：
+# "my-platform" = { base_url = "https://api.openai.com", api_key = "sk-your-key", rpm = 60 }
 "openai" = { base_url = "https://api.openai.com", api_key = "sk-your-key" }
 "anthropic" = { base_url = "https://api.anthropic.com", api_key = "sk-ant-your-key" }
 
@@ -79,7 +79,7 @@ platform = "openai"
 - **热重载**：改完 `config.toml` 保存即生效。调整上限不会清空已用配额，因此**调小**上限（但仍大于 0）不会让请求突然涌向上游。
 - ⚠️ **删除 `rpm`（或把它设为 0）会立刻放行该平台全部排队中的请求，并取消该平台的限流**——这恰恰是最容易打爆上游的操作，请谨慎使用。
 
-需要限流时，在平台配置里写上 `rpm`（或取消注释示例中的 `rpm`）即可启用；不写则完全不限流：
+需要限流时，在平台配置里写上 `rpm` 字段即可启用（见下方示例）；不写则完全不限流：
 
 ```toml
 [platforms]
