@@ -628,10 +628,11 @@ func TestProxyHandler_ClientDisconnectWhileQueued(t *testing.T) {
 	// 第二个请求排队期间客户端断开。
 	ctx, cancel := context.WithCancel(context.Background())
 	second := newAuthorizedRequest("/v1/responses", "model-a").WithContext(ctx)
+	rec := httptest.NewRecorder()
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		h.ServeHTTP(httptest.NewRecorder(), second)
+		h.ServeHTTP(rec, second)
 	}()
 
 	waitForQueue(t, h)
@@ -643,12 +644,72 @@ func TestProxyHandler_ClientDisconnectWhileQueued(t *testing.T) {
 		t.Fatal("客户端断开后 handler 应立即结束")
 	}
 
+	// 客户端断开时不写任何响应。
+	// 注意：httptest.ResponseRecorder 的 Code 默认就是 200，不能用它判断「没写响应」，
+	// 只有 Body.Len() 可用。
+	if rec.Body.Len() != 0 {
+		t.Errorf("客户端断开时不应写响应，实际写入 %d 字节: %s", rec.Body.Len(), rec.Body.String())
+	}
+
 	// 断开的请求不应打到上游
 	time.Sleep(100 * time.Millisecond)
 	select {
 	case at := <-arrivals:
 		t.Errorf("断开的请求不应发往上游，但收到了到达记录 %v", at)
 	default:
+	}
+}
+
+// TestProxyHandler_UnlimitedPlatformDoesNotAcquireSlot 验证未配置 rpm
+// （platform.RPM == 0）的平台完全不申请槽位：即使注册表里存在该平台的真实限流器，
+// 额度也不会被消耗。
+func TestProxyHandler_UnlimitedPlatformDoesNotAcquireSlot(t *testing.T) {
+	log.SetOutput(io.Discard)
+	defer log.SetOutput(os.Stderr)
+
+	arrivals := make(chan time.Time, 4)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		arrivals <- time.Now()
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	t.Cleanup(upstream.Close)
+
+	cfg := &config.Config{
+		AllowedKeys: []string{"client-key"},
+		Platforms: map[string]config.Platform{
+			// RPM 未配置（0）= 不限流。
+			"up": {BaseURL: upstream.URL, APIKey: "sk-upstream"},
+		},
+		Models: map[string]string{"model-a": "up"},
+	}
+	registry := limiter.NewRegistry(time.Second)
+	// 注册表里为该平台预建一个**上限为 5** 的真实限流器：
+	// 只有限流器真的被 Acquire 过，窗口计数才会增加。
+	// 若用上限 0 的限流器，limiter 的 limit<=0 分支不记账，
+	// 窗口计数恒为 0，就无法区分「没调用 Acquire」和「调用了但没记账」。
+	registry.SetLimits(map[string]int{"up": 5})
+	h := NewProxyHandler(matcher.NewMatcher(cfg), registry)
+
+	req := newAuthorizedRequest("/v1/responses", "model-a")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("期望 200，实际 %d", w.Code)
+	}
+
+	select {
+	case <-arrivals:
+	case <-time.After(time.Second):
+		t.Fatal("上游未收到请求")
+	}
+
+	count, queue := h.limiters.Stats("up")
+	if count != 0 {
+		t.Errorf("未配置 rpm 的平台不应消耗额度，窗口计数期望 0，实际 %d", count)
+	}
+	if queue != 0 {
+		t.Errorf("未配置 rpm 的平台不应排队，等待队列期望 0，实际 %d", queue)
 	}
 }
 

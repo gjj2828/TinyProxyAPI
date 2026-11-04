@@ -3,6 +3,7 @@ package handler
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -150,6 +151,11 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if h.limiters != nil && platform.RPM > 0 {
 		result, err := h.limiters.Acquire(r.Context(), platform.ID, platform.RPM)
 		if err != nil {
+			if !errors.Is(err, context.Canceled) {
+				// 客户端断开以外的错误不应被静默吞掉，否则请求会「消失」，
+				// 客户端拿到空的 200 而排障毫无线索。
+				log.Printf("platform %s rate limiter error: %v", platform.ID, err)
+			}
 			// 客户端在排队期间断开，响应已经无处可去，直接结束。
 			return
 		}
