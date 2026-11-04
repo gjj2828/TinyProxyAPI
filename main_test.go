@@ -276,7 +276,12 @@ func TestRegistryCreatedOnlyOnceInMain(t *testing.T) {
 }
 
 // collectGoFiles 递归收集目录下所有非测试用的 .go 文件
-// （跳过 _test.go，以及 .git / node_modules / vendor 这类与源码无关的目录）。
+// （跳过 _test.go，以及隐藏目录与 node_modules / vendor / worktrees 这类
+// 与源码无关的目录）。
+//
+// 隐藏目录必须整体跳过：git worktree 的检出目录（.worktrees/<name>/）
+// 里有本仓库的另一份完整源码，若把它算进来，同一个注册表创建点会被数两遍，
+// 断言在主检出目录上假失败。
 func collectGoFiles(root string) ([]string, error) {
 	var files []string
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
@@ -284,8 +289,7 @@ func collectGoFiles(root string) ([]string, error) {
 			return err
 		}
 		if d.IsDir() {
-			name := d.Name()
-			if path != root && (name == ".git" || name == "node_modules" || name == "vendor") {
+			if path != root && skipSourceDir(d.Name()) {
 				return fs.SkipDir
 			}
 			return nil
@@ -300,4 +304,15 @@ func collectGoFiles(root string) ([]string, error) {
 		return nil, err
 	}
 	return files, nil
+}
+
+// skipSourceDir 判断目录名是否应当被源码扫描跳过。
+// 隐藏目录（以 "." 开头）一刀切最稳：Go 源码不会放在隐藏目录里，
+// 而 .git / .worktrees 都在其中。
+func skipSourceDir(name string) bool {
+	switch name {
+	case "node_modules", "vendor", "worktrees":
+		return true
+	}
+	return strings.HasPrefix(name, ".")
 }
