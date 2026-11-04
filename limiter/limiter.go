@@ -196,6 +196,8 @@ func (l *Limiter) removeWaiter(target *waiter) {
 
 // SetLimit 就地更新上限，并立即重新调度。
 // 上限为 0 表示不再限流，所有等待者立即放行。
+// rpm < 0 与 0 同义（同样是不限流），本方法不会因此报错：
+// 配置层在加载阶段就会拦掉负值，这里只是把该前提写明，免得被误用。
 func (l *Limiter) SetLimit(rpm int) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
