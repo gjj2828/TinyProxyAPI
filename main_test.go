@@ -2,15 +2,18 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gjj2828/TinyProxyAPI/config"
 	"github.com/gjj2828/TinyProxyAPI/handler"
+	"github.com/gjj2828/TinyProxyAPI/limiter"
 	"github.com/gjj2828/TinyProxyAPI/matcher"
 )
 
@@ -34,7 +37,7 @@ func TestHotReload_TakesEffectImmediately(t *testing.T) {
 		Models: map[string]string{"m1": "p"},
 	}
 
-	h := handler.NewProxyHandler(matcher.NewMatcher(cfg1))
+	h := handler.NewProxyHandler(matcher.NewMatcher(cfg1), nil)
 
 	ts := httptest.NewServer(h)
 	defer ts.Close()
@@ -98,4 +101,49 @@ func mustStatus(t *testing.T, req func(string) (int, string), auth string) int {
 	t.Helper()
 	code, _ := req(auth)
 	return code
+}
+
+func TestApplyLimits_SyncsRPMToRegistry(t *testing.T) {
+	cfg := &config.Config{
+		Platforms: map[string]config.Platform{
+			"p": {BaseURL: "http://127.0.0.1:1", APIKey: "sk-x", RPM: 1},
+			"q": {BaseURL: "http://127.0.0.1:1", APIKey: "sk-y"},
+		},
+	}
+	reg := limiter.NewRegistry(200 * time.Millisecond)
+	applyLimits(cfg, reg)
+
+	// p 的上限是 1：第二次申请应当排队。
+	if _, err := reg.Acquire(context.Background(), "p", 1); err != nil {
+		t.Fatal(err)
+	}
+	res, err := reg.Acquire(context.Background(), "p", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Waited {
+		t.Error("rpm=1 的平台第二次申请应排队")
+	}
+}
+
+func TestApplyLimits_KeepsWindowHistoryAcrossReload(t *testing.T) {
+	cfg := &config.Config{
+		Platforms: map[string]config.Platform{
+			"p": {BaseURL: "http://127.0.0.1:1", APIKey: "sk-x", RPM: 1},
+		},
+	}
+	// 窗口取 2s（而非 brief 的 200ms）：本用例断言的是「重载后窗口计数仍为 1」，
+	// 200ms 窗口要求 Acquire 与 Stats 之间不发生超过 200ms 的停顿，
+	// 在负载高的机器上会偶发失败。窗口只影响统计口径，不影响被验证的语义。
+	reg := limiter.NewRegistry(2 * time.Second)
+	applyLimits(cfg, reg)
+	if _, err := reg.Acquire(context.Background(), "p", 1); err != nil {
+		t.Fatal(err)
+	}
+	// 模拟热重载：同一份配置再推一次。
+	applyLimits(cfg, reg)
+	count, _ := reg.Stats("p")
+	if count != 1 {
+		t.Errorf("重载后窗口历史应保留，期望 1 实际 %d", count)
+	}
 }

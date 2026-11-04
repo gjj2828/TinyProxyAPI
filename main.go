@@ -14,6 +14,7 @@ import (
 
 	"github.com/gjj2828/TinyProxyAPI/config"
 	"github.com/gjj2828/TinyProxyAPI/handler"
+	"github.com/gjj2828/TinyProxyAPI/limiter"
 	"github.com/gjj2828/TinyProxyAPI/matcher"
 	"github.com/gjj2828/TinyProxyAPI/signal"
 	"github.com/gjj2828/TinyProxyAPI/state"
@@ -78,6 +79,19 @@ func openConfigFile(path string) {
 		log.Printf("warn: ShellExecute failed (%d), falling back to notepad: %s", ret, path)
 		fallbackNotepad()
 	}
+}
+
+// applyLimits 把配置里的 rpm 同步到限流器注册表。
+//
+// 上限只在这里更新（重载方单向推送），请求路径不回写上限，
+// 这样「重载前读到旧 matcher 的请求」不会把上限改回旧值。
+// 不在配置里的平台保持原上限不变，其窗口历史也保留。
+func applyLimits(cfg *config.Config, reg *limiter.Registry) {
+	limits := make(map[string]int, len(cfg.Platforms))
+	for id, p := range cfg.Platforms {
+		limits[id] = p.RPM
+	}
+	reg.SetLimits(limits)
 }
 
 // toggleLogWindow 切换日志窗口可见性，并同步托盘菜单勾选状态。
@@ -232,7 +246,11 @@ func main() {
 
 	// 启动 HTTP 服务器
 	m := matcher.NewMatcher(conf)
-	h := handler.NewProxyHandler(m)
+	// 限流器注册表跨热重载存活：同一个 platform id 始终复用同一个限流器，
+	// 因此改配置不会清空已用配额，避免瞬间向上游倾泻一批请求。
+	registry := limiter.NewRegistry(limiter.DefaultWindow)
+	applyLimits(conf, registry)
+	h := handler.NewProxyHandler(m, registry)
 
 	go func() {
 		log.Printf("server listening on %s", conf.Server.Addr)
@@ -277,6 +295,8 @@ func main() {
 				log.Printf("failed to reload config: %v", err)
 				continue
 			}
+			// 同步各平台的 rpm 上限；注册表本身不重建，窗口历史得以保留。
+			applyLimits(newCfg, registry)
 			// 复用现有 handler，仅原子替换其 matcher 指针。
 			// 这样 HTTP server 持有的 handler 永远不变，但 ServeHTTP
 			// 内部每次都会 Load 最新 matcher，新请求立即走新配置。
