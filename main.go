@@ -265,9 +265,13 @@ func main() {
 	applyLimits(conf, registry)
 	h := handler.NewProxyHandler(m, registry)
 
+	// 监听地址在启动时确定一次：热重载只改 matcher 与限流上限，不改监听地址。
+	// 这里先把地址取到局部变量，避免 goroutine 再去读全局 conf
+	// （与热重载 goroutine 对全局变量的写入构成数据竞争）。
+	addr := conf.Server.Addr
 	go func() {
-		log.Printf("server listening on %s", conf.Server.Addr)
-		if err := http.ListenAndServe(conf.Server.Addr, h); err != nil {
+		log.Printf("server listening on %s", addr)
+		if err := http.ListenAndServe(addr, h); err != nil {
 			log.Printf("server error: %v", err)
 		}
 	}()
@@ -313,7 +317,9 @@ func main() {
 			// 内部每次都会 Load 最新 matcher，新请求立即走新配置；
 			// 注册表不重建，因此窗口历史（已用配额）得以保留。
 			applyReload(newCfg, registry, h)
-			conf = newCfg
+			// 注意：这里**不要**把 newCfg 写回全局 conf。
+			// 启动之后全局 conf 再无人读取（matcher 与限流上限都持有各自的快照），
+			// 这次写入既是无用功，又会和读取 conf 的 goroutine 形成数据竞争。
 			log.Println("config reloaded successfully")
 		}
 	}()

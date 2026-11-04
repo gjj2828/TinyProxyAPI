@@ -5,9 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -244,13 +246,58 @@ func TestApplyReload_KeepsWindowHistoryAcrossReload(t *testing.T) {
 //
 // 这条不变量无法用「注册表由外部传入」的单元测试表达
 // （指针是外部给的，applyLimits/applyReload 拿不到重建的机会），
-// 因此这里做一次源码级断言，锁住 main.go 里的唯一创建点。
+// 因此这里做一次源码级断言，锁住全仓（排除 _test.go）的唯一创建点。
+//
+// 扫描范围是**全仓**而不是只看 main.go：只看 main.go 的话，
+// 把注册表创建挪到别的文件里，这条断言仍然会通过，挡不住回归。
 func TestRegistryCreatedOnlyOnceInMain(t *testing.T) {
-	src, err := os.ReadFile("main.go")
+	files, err := collectGoFiles(".")
 	if err != nil {
-		t.Fatalf("读取 main.go 失败: %v", err)
+		t.Fatalf("扫描源码目录失败: %v", err)
 	}
-	if n := strings.Count(string(src), "limiter.NewRegistry("); n != 1 {
-		t.Errorf("main.go 中 limiter.NewRegistry 调用点应恰好为 1，实际 %d", n)
+	if len(files) == 0 {
+		t.Fatal("没有扫描到任何 .go 文件")
 	}
+
+	total := 0
+	for _, path := range files {
+		src, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("读取 %s 失败: %v", path, err)
+		}
+		if n := strings.Count(string(src), "limiter.NewRegistry("); n > 0 {
+			t.Logf("%s 中 limiter.NewRegistry 调用点: %d", path, n)
+			total += n
+		}
+	}
+	if total != 1 {
+		t.Errorf("全仓 limiter.NewRegistry 调用点应恰好为 1，实际 %d", total)
+	}
+}
+
+// collectGoFiles 递归收集目录下所有非测试用的 .go 文件
+// （跳过 _test.go，以及 .git / node_modules / vendor 这类与源码无关的目录）。
+func collectGoFiles(root string) ([]string, error) {
+	var files []string
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			name := d.Name()
+			if path != root && (name == ".git" || name == "node_modules" || name == "vendor") {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		files = append(files, path)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return files, nil
 }
