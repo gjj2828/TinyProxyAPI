@@ -17,7 +17,9 @@ platform = "openai"
 # 路由到同一平台的所有模型、所有客户端 key 共用这一份配额。
 # 超额的请求会在代理内部排队等待，不会返回 429。
 # 不写 rpm（或写 0）表示不限流，行为与不配置时完全一致。
-"openai"    = { base_url = "https://api.openai.com",    api_key = "sk-your-openai-key", rpm = 60 }
+# 需要限流时，取消注释下面这行示例并换成你自己的平台（平台名不要和上面的重名）：
+# "my-platform" = { base_url = "https://api.openai.com", api_key = "sk-your-openai-key", rpm = 60 }
+"openai"    = { base_url = "https://api.openai.com",    api_key = "sk-your-openai-key" }
 "anthropic" = { base_url = "https://api.anthropic.com", api_key = "sk-ant-your-anthropic-key" }
 "relay"     = { base_url = "https://your-relay.example.com", api_key = "sk-your-relay-key" }
 

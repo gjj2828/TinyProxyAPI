@@ -42,7 +42,9 @@ addr = ":3178"
 platform = "openai"
 
 [platforms]
-"openai" = { base_url = "https://api.openai.com", api_key = "sk-your-key", rpm = 60 }
+# 需要限流时，在平台配置里加上 rpm 字段（示例见下方注释）：
+# "openai" = { base_url = "https://api.openai.com", api_key = "sk-your-key", rpm = 60 }
+"openai" = { base_url = "https://api.openai.com", api_key = "sk-your-key" }
 "anthropic" = { base_url = "https://api.anthropic.com", api_key = "sk-ant-your-key" }
 
 [models]
@@ -74,7 +76,10 @@ platform = "openai"
 - **不写 `rpm` 就是不限流**：行为与不加这个配置时完全一样，`rpm = 0` 亦然。
 - **只统计真正发往上游的请求**：本地鉴权失败（401）、模型未配置（404）、body 解析失败（400）都不占用配额。
 - **客户端断开**：等待期间客户端断开连接的请求会退出队列，不占用配额。
-- **热重载**：改完 `config.toml` 保存即生效。调整上限不会清空已用配额，因此调小上限不会让请求突然涌向上游。
+- **热重载**：改完 `config.toml` 保存即生效。调整上限不会清空已用配额，因此**调小**上限（但仍大于 0）不会让请求突然涌向上游。
+- ⚠️ **删除 `rpm`（或把它设为 0）会立刻放行该平台全部排队中的请求，并取消该平台的限流**——这恰恰是最容易打爆上游的操作，请谨慎使用。
+
+需要限流时，在平台配置里写上 `rpm`（或取消注释示例中的 `rpm`）即可启用；不写则完全不限流：
 
 ```toml
 [platforms]

@@ -40,7 +40,9 @@ addr = ":3178"
 platform = "openai"
 
 [platforms]
-"openai" = { base_url = "https://api.openai.com", api_key = "sk-your-key", rpm = 60 }
+# To enable rate limiting, add the rpm field to the platform (see the commented example below):
+# "openai" = { base_url = "https://api.openai.com", api_key = "sk-your-key", rpm = 60 }
+"openai" = { base_url = "https://api.openai.com", api_key = "sk-your-key" }
 "anthropic" = { base_url = "https://api.anthropic.com", api_key = "sk-ant-your-key" }
 
 [models]
@@ -72,7 +74,10 @@ Adding an optional `rpm` (requests per minute) to a platform makes the proxy que
 - **No `rpm` means unlimited**: behavior is identical to not configuring it; `rpm = 0` is the same.
 - **Only requests actually sent upstream count**: local auth failures (401), unconfigured models (404) and malformed bodies (400) never consume quota.
 - **Client disconnects**: a request whose client disconnects while waiting leaves the queue without consuming quota.
-- **Hot reload**: changes to `config.toml` take effect on save. Adjusting the limit never clears the already-used quota, so lowering it will not suddenly flood the upstream.
+- **Hot reload**: changes to `config.toml` take effect on save. Adjusting the limit never clears the already-used quota, so **lowering** it (but keeping it above 0) will not suddenly flood the upstream.
+- ⚠️ **Removing `rpm` (or setting it to 0) immediately releases every queued request for that platform and disables the limit**—that is precisely the operation most likely to flood the upstream, so use it with care.
+
+To enable the limit, add `rpm` to the platform configuration (or uncomment the `rpm` in the example); without it the platform is not limited at all:
 
 ```toml
 [platforms]
