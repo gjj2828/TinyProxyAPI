@@ -94,6 +94,11 @@ func TestMatch_FillsPlatformID(t *testing.T) {
 	if p.ID != "openai" {
 		t.Errorf("期望 platform ID=openai，实际 %q", p.ID)
 	}
+	// Match 返回的是 map 值副本：填充 ID 不能回写进共享的 Platforms map，
+	// 否则并发请求方会共享同一份可变状态。
+	if cfg.Platforms["openai"].ID != "" {
+		t.Errorf("期望共享 map 中的 platform ID 保持为空，实际 %q", cfg.Platforms["openai"].ID)
+	}
 }
 
 func TestMatcher_GetAllowedKeys(t *testing.T) {

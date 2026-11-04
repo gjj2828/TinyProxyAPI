@@ -3,13 +3,21 @@ package handler
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"sort"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/gjj2828/TinyProxyAPI/config"
+	"github.com/gjj2828/TinyProxyAPI/limiter"
 	"github.com/gjj2828/TinyProxyAPI/matcher"
 )
 
@@ -25,7 +33,7 @@ func TestProxyHandler_ServeHTTP(t *testing.T) {
 		},
 	}
 	m := matcher.NewMatcher(cfg)
-	h := NewProxyHandler(m)
+	h := NewProxyHandler(m, nil)
 
 	// Test 404 for unknown model (fallback to nonexistent default platform)
 	req := httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewBufferString(`{"model":"unknown"}`))
@@ -83,7 +91,7 @@ func TestProxyHandler_ListModels(t *testing.T) {
 		},
 	}
 	m := matcher.NewMatcher(cfg)
-	h := NewProxyHandler(m)
+	h := NewProxyHandler(m, nil)
 
 	// Test 401 for missing Authorization header
 	req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
@@ -185,7 +193,7 @@ func TestProxyHandler_ProtocolRouting(t *testing.T) {
 			"model-a": "up",
 		},
 	}
-	h := NewProxyHandler(matcher.NewMatcher(cfg))
+	h := NewProxyHandler(matcher.NewMatcher(cfg), nil)
 
 	cases := []struct {
 		name          string
@@ -266,7 +274,7 @@ func TestProxyHandler_EndpointRouting(t *testing.T) {
 			"model-a": "up",
 		},
 	}
-	h := NewProxyHandler(matcher.NewMatcher(cfg))
+	h := NewProxyHandler(matcher.NewMatcher(cfg), nil)
 
 	// 不支持的端点 → 404
 	req := httptest.NewRequest(http.MethodPost, "/v1/embeddings", bytes.NewBufferString(`{"model":"model-a"}`))
@@ -338,7 +346,7 @@ func TestProxyHandler_TokenEndpointGuards(t *testing.T) {
 		},
 		Models: map[string]string{"model-a": "up"},
 	}
-	h := NewProxyHandler(matcher.NewMatcher(cfg))
+	h := NewProxyHandler(matcher.NewMatcher(cfg), nil)
 
 	cases := []struct {
 		name         string
@@ -400,4 +408,261 @@ func TestProxyHandler_TokenEndpointGuards(t *testing.T) {
 			}
 		})
 	}
+}
+
+// newRateLimitedHandler 构造一个带限流注册表的 handler，
+// 并返回记录上游到达时刻的通道。两个模型都路由到同一个平台 "up"。
+func newRateLimitedHandler(t *testing.T, rpm int, window time.Duration) (*ProxyHandler, chan time.Time) {
+	t.Helper()
+	arrivals := make(chan time.Time, 16)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		arrivals <- time.Now()
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	t.Cleanup(upstream.Close)
+
+	cfg := &config.Config{
+		AllowedKeys: []string{"client-key"},
+		Platforms: map[string]config.Platform{
+			"up": {BaseURL: upstream.URL, APIKey: "sk-upstream", RPM: rpm},
+		},
+		Models: map[string]string{"model-a": "up", "model-b": "up"},
+	}
+	registry := limiter.NewRegistry(window)
+	registry.SetLimits(map[string]int{"up": rpm})
+	return NewProxyHandler(matcher.NewMatcher(cfg), registry), arrivals
+}
+
+// newAuthorizedRequest 构造一个带合法客户端凭证的请求。
+func newAuthorizedRequest(path, model string) *http.Request {
+	req := httptest.NewRequest(http.MethodPost, path, bytes.NewBufferString(`{"model":"`+model+`"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer client-key")
+	return req
+}
+
+// TestProxyHandler_QueuesRequestsBeyondRPM 验证超出 RPM 的请求在代理内部排队，
+// 而不是被拒绝（没有 429，也没有超时）。
+func TestProxyHandler_QueuesRequestsBeyondRPM(t *testing.T) {
+	log.SetOutput(io.Discard)
+	defer log.SetOutput(os.Stderr)
+
+	const window = 80 * time.Millisecond
+	h, arrivals := newRateLimitedHandler(t, 2, window)
+
+	post := func() {
+		req := newAuthorizedRequest("/v1/responses", "model-a")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Errorf("期望 200，实际 %d", w.Code)
+		}
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 3; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			post()
+		}()
+	}
+	wg.Wait()
+
+	var times []time.Time
+	for i := 0; i < 3; i++ {
+		select {
+		case at := <-arrivals:
+			times = append(times, at)
+		case <-time.After(3 * time.Second):
+			t.Fatalf("上游只收到 %d 个请求，期望 3 个", len(times))
+		}
+	}
+	sort.Slice(times, func(i, j int) bool { return times[i].Before(times[j]) })
+	if gap := times[2].Sub(times[0]); gap < window*8/10 {
+		t.Errorf("第 3 个请求应被延迟至少 %v，实际间隔 %v", window, gap)
+	}
+}
+
+// TestProxyHandler_SharedQuotaAcrossModels 验证同一平台下的不同模型共享同一份配额。
+func TestProxyHandler_SharedQuotaAcrossModels(t *testing.T) {
+	log.SetOutput(io.Discard)
+	defer log.SetOutput(os.Stderr)
+
+	const window = 80 * time.Millisecond
+	h, arrivals := newRateLimitedHandler(t, 1, window)
+
+	post := func(model string) {
+		req := newAuthorizedRequest("/v1/responses", model)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+	}
+
+	var wg sync.WaitGroup
+	for _, model := range []string{"model-a", "model-b"} {
+		wg.Add(1)
+		go func(m string) {
+			defer wg.Done()
+			post(m)
+		}(model)
+	}
+	wg.Wait()
+
+	var times []time.Time
+	for i := 0; i < 2; i++ {
+		select {
+		case at := <-arrivals:
+			times = append(times, at)
+		case <-time.After(3 * time.Second):
+			t.Fatalf("上游只收到 %d 个请求，期望 2 个", len(times))
+		}
+	}
+	sort.Slice(times, func(i, j int) bool { return times[i].Before(times[j]) })
+	if gap := times[1].Sub(times[0]); gap < window*8/10 {
+		t.Errorf("同一平台的两个模型应共享配额，实际间隔 %v", gap)
+	}
+}
+
+// TestProxyHandler_TokenCountEndpointConsumesQuota 验证 token 计数端点
+// 同样是发往上游的请求，占用配额。
+func TestProxyHandler_TokenCountEndpointConsumesQuota(t *testing.T) {
+	log.SetOutput(io.Discard)
+	defer log.SetOutput(os.Stderr)
+
+	const window = 80 * time.Millisecond
+	h, arrivals := newRateLimitedHandler(t, 1, window)
+
+	// token 计数端点同样是发往上游的请求，占用配额。
+	countReq := httptest.NewRequest(http.MethodPost, "/v1/messages/count_tokens", bytes.NewBufferString(`{"model":"model-a"}`))
+	countReq.Header.Set("Content-Type", "application/json")
+	countReq.Header.Set("x-api-key", "client-key")
+	countResp := httptest.NewRecorder()
+	h.ServeHTTP(countResp, countReq)
+	if countResp.Code != http.StatusOK {
+		t.Fatalf("期望 200，实际 %d", countResp.Code)
+	}
+
+	start := time.Now()
+	req := newAuthorizedRequest("/v1/responses", "model-a")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("期望 200，实际 %d", w.Code)
+	}
+	if elapsed := time.Since(start); elapsed < window*8/10 {
+		t.Errorf("token 计数端点应占用配额，后续请求应被延迟，实际只延迟 %v", elapsed)
+	}
+	for i := 0; i < 2; i++ {
+		select {
+		case <-arrivals:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("上游只收到 %d 个请求，期望 2 个", i)
+		}
+	}
+}
+
+// TestProxyHandler_LocalAuthFailureDoesNotConsumeQuota 验证本地 401 不消耗配额。
+func TestProxyHandler_LocalAuthFailureDoesNotConsumeQuota(t *testing.T) {
+	log.SetOutput(io.Discard)
+	defer log.SetOutput(os.Stderr)
+
+	const window = 300 * time.Millisecond
+	h, arrivals := newRateLimitedHandler(t, 1, window)
+
+	// 第一次请求鉴权失败（401），不应占用配额。
+	bad := httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewBufferString(`{"model":"model-a"}`))
+	bad.Header.Set("Content-Type", "application/json")
+	bad.Header.Set("Authorization", "Bearer wrong-key")
+	badResp := httptest.NewRecorder()
+	h.ServeHTTP(badResp, bad)
+	if badResp.Code != http.StatusUnauthorized {
+		t.Fatalf("期望 401，实际 %d", badResp.Code)
+	}
+
+	start := time.Now()
+	good := newAuthorizedRequest("/v1/responses", "model-a")
+	goodResp := httptest.NewRecorder()
+	h.ServeHTTP(goodResp, good)
+	elapsed := time.Since(start)
+
+	if goodResp.Code != http.StatusOK {
+		t.Fatalf("期望 200，实际 %d", goodResp.Code)
+	}
+	if elapsed > window/2 {
+		t.Errorf("鉴权失败的请求不应消耗配额，实际延迟 %v", elapsed)
+	}
+	select {
+	case <-arrivals:
+	case <-time.After(time.Second):
+		t.Fatal("上游未收到请求")
+	}
+}
+
+// TestProxyHandler_ClientDisconnectWhileQueued 验证排队期间客户端断开时，
+// handler 立即结束且不会把请求发往上游。
+func TestProxyHandler_ClientDisconnectWhileQueued(t *testing.T) {
+	log.SetOutput(io.Discard)
+	defer log.SetOutput(os.Stderr)
+
+	// 窗口取 2s：本测试只依赖「取消时槽位尚未腾出」这一条，
+	// 窗口越长越不容易在 cancel 之前被放行，测试本身耗时不变。
+	const window = 2 * time.Second
+	h, arrivals := newRateLimitedHandler(t, 1, window)
+
+	// 第一个请求占用配额。
+	first := newAuthorizedRequest("/v1/responses", "model-a")
+	firstResp := httptest.NewRecorder()
+	h.ServeHTTP(firstResp, first)
+	if firstResp.Code != http.StatusOK {
+		t.Fatalf("期望 200，实际 %d", firstResp.Code)
+	}
+	// 排空通道：第一个请求已经在上游留下了一条到达记录，
+	// 不读走它的话，后面的「不应有新到达」断言会误判成被取消的请求发了上游。
+	select {
+	case <-arrivals:
+	case <-time.After(time.Second):
+		t.Fatal("上游未收到第一个请求")
+	}
+
+	// 第二个请求排队期间客户端断开。
+	ctx, cancel := context.WithCancel(context.Background())
+	second := newAuthorizedRequest("/v1/responses", "model-a").WithContext(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.ServeHTTP(httptest.NewRecorder(), second)
+	}()
+
+	waitForQueue(t, h)
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("客户端断开后 handler 应立即结束")
+	}
+
+	// 断开的请求不应打到上游
+	time.Sleep(100 * time.Millisecond)
+	select {
+	case at := <-arrivals:
+		t.Errorf("断开的请求不应发往上游，但收到了到达记录 %v", at)
+	default:
+	}
+}
+
+// waitForQueue 等待 handler 内部出现排队（通过注册表的队列长度观察）。
+func waitForQueue(t *testing.T, h *ProxyHandler) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if h.limiters != nil {
+			if _, q := h.limiters.Stats("up"); q > 0 {
+				return
+			}
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatal("等待排队超时")
 }

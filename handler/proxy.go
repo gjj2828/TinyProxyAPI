@@ -6,12 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
 	"strings"
 	"sync/atomic"
 
+	"github.com/gjj2828/TinyProxyAPI/limiter"
 	"github.com/gjj2828/TinyProxyAPI/matcher"
 )
 
@@ -39,12 +41,15 @@ var endpointProtocol = map[string]string{
 
 // ProxyHandler 是 HTTP server 持有的单例 handler。
 // matcher 通过 atomic.Pointer 持有，支持运行时原子替换（热重载）。
+// limiters 是平台级限流器注册表，为 nil 时完全不限流。
 type ProxyHandler struct {
-	matcher atomic.Pointer[matcher.Matcher]
+	matcher  atomic.Pointer[matcher.Matcher]
+	limiters *limiter.Registry
 }
 
-func NewProxyHandler(m *matcher.Matcher) *ProxyHandler {
-	h := &ProxyHandler{}
+// NewProxyHandler 创建 handler。registry 为 nil 时不做任何限流。
+func NewProxyHandler(m *matcher.Matcher, registry *limiter.Registry) *ProxyHandler {
+	h := &ProxyHandler{limiters: registry}
 	h.matcher.Store(m)
 	return h
 }
@@ -137,6 +142,21 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !isAllowedKey(m.GetAllowedKeys(), authKey) {
 		writeAuthError(w, "invalid api key")
 		return
+	}
+
+	// 平台级 RPM 限流：额度耗尽时在代理内部排队，直到窗口腾出空位。
+	// 槽位在鉴权与模型匹配之后才申请，因此本地 401/404/400 不消耗配额。
+	// platform.RPM == 0 表示未配置限流，完全不申请槽位。
+	if h.limiters != nil && platform.RPM > 0 {
+		result, err := h.limiters.Acquire(r.Context(), platform.ID, platform.RPM)
+		if err != nil {
+			// 客户端在排队期间断开，响应已经无处可去，直接结束。
+			return
+		}
+		if result.Waited {
+			log.Printf("platform %s rate-limited: waited %s (window count %d, queue %d)",
+				platform.ID, result.WaitedFor, result.WindowCount, result.QueueLen)
+		}
 	}
 
 	// 构建目标 URL —— NewSingleHostReverseProxy 会把 r.URL.Path 追加到 target.Path 后面，
