@@ -236,6 +236,158 @@ func TestLimiter_InvalidWindowFallsBackToDefault(t *testing.T) {
 	}
 }
 
+func TestLimiter_SetLimitZeroReleasesWaiters(t *testing.T) {
+	l := NewLimiter(500*time.Millisecond, 1)
+	if _, err := l.Acquire(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if _, err := l.Acquire(context.Background()); err != nil {
+			t.Errorf("等待者失败: %v", err)
+		}
+	}()
+	waitFor(t, func() bool { return l.QueueLen() == 1 })
+	l.SetLimit(0)
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("上限置 0 后等待者应立刻被放行")
+	}
+}
+
+func TestLimiter_SetLimitLowerKeepsWaitersQueued(t *testing.T) {
+	const window = 200 * time.Millisecond
+	l := NewLimiter(window, 3)
+	for i := 0; i < 3; i++ {
+		if _, err := l.Acquire(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := l.Acquire(context.Background())
+		done <- err
+	}()
+	waitFor(t, func() bool { return l.QueueLen() == 1 })
+	l.SetLimit(1)
+	select {
+	case err := <-done:
+		t.Fatalf("上限调小后等待者不应立刻被放行（err=%v）", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	if got := l.WindowCount(); got != 3 {
+		t.Errorf("窗口历史应保留，期望 3 实际 %d", got)
+	}
+	// 收尾：等窗口滑出后等待者会被放行，把 goroutine 收干净，
+	// 避免测试已经结束后它再往 t 上写日志。
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("等待者最终应被放行")
+	}
+}
+
+func TestLimiter_SetLimitHigherReleasesImmediately(t *testing.T) {
+	l := NewLimiter(5*time.Second, 1)
+	if _, err := l.Acquire(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if _, err := l.Acquire(context.Background()); err != nil {
+			t.Errorf("等待者失败: %v", err)
+		}
+	}()
+	waitFor(t, func() bool { return l.QueueLen() == 1 })
+	l.SetLimit(2)
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("上限调大后等待者应立刻被放行")
+	}
+}
+
+func TestRegistry_ReusesLimiterAndIgnoresIncomingRPM(t *testing.T) {
+	r := NewRegistry(200 * time.Millisecond)
+	// 首次访问：限流器不存在，用传入的 rpm=5 创建。
+	if _, err := r.Acquire(context.Background(), "p", 5); err != nil {
+		t.Fatal(err)
+	}
+	// 上限改成 2。
+	r.SetLimits(map[string]int{"p": 2})
+	// 第 2 次申请：窗口计数 1 < 2，立即通过。
+	res, err := r.Acquire(context.Background(), "p", 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Waited {
+		t.Error("第 2 次申请不应排队")
+	}
+	count, _ := r.Stats("p")
+	if count != 2 {
+		t.Errorf("窗口计数应为 2，实际 %d", count)
+	}
+	// 第 3 次申请：窗口计数已达上限 2，必须排队。
+	// 若上限被请求路径传入的 rpm=5 改回，这里就不会排队。
+	res, err = r.Acquire(context.Background(), "p", 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Waited {
+		t.Error("上限为 2 时第 3 次申请应排队，说明上限被请求路径改回了 5")
+	}
+}
+
+func TestRegistry_SetLimitsPreservesHistoryAndUnlistedPlatforms(t *testing.T) {
+	r := NewRegistry(300 * time.Millisecond)
+	if _, err := r.Acquire(context.Background(), "p", 1); err != nil {
+		t.Fatal(err)
+	}
+	r.SetLimits(map[string]int{"p": 1, "q": 5})
+	count, _ := r.Stats("p")
+	if count != 1 {
+		t.Errorf("SetLimits 不应清空窗口历史，期望 1 实际 %d", count)
+	}
+	// "p" 不在这次 SetLimits 之外的情况：换一批 map，"p" 保持原值。
+	r.SetLimits(map[string]int{"other": 3})
+	count, _ = r.Stats("p")
+	if count != 1 {
+		t.Errorf("未列出的平台应保持原值，窗口计数期望 1 实际 %d", count)
+	}
+}
+
+func TestRegistry_ZeroLimitMeansUnlimited(t *testing.T) {
+	r := NewRegistry(300 * time.Millisecond)
+	if _, err := r.Acquire(context.Background(), "p", 2); err != nil {
+		t.Fatal(err)
+	}
+	r.SetLimits(map[string]int{"p": 0})
+	res, err := r.Acquire(context.Background(), "p", 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Waited {
+		t.Error("上限为 0 表示不限流，不应排队")
+	}
+}
+
+func TestRegistry_PlatformsAreIndependent(t *testing.T) {
+	r := NewRegistry(300 * time.Millisecond)
+	if _, err := r.Acquire(context.Background(), "p", 1); err != nil {
+		t.Fatal(err)
+	}
+	res, err := r.Acquire(context.Background(), "q", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Waited {
+		t.Error("不同平台不应互相影响")
+	}
+}
+
 // waitFor 轮询直到 cond 为真，超时则测试失败。
 func waitFor(t *testing.T, cond func() bool) {
 	t.Helper()

@@ -194,6 +194,15 @@ func (l *Limiter) removeWaiter(target *waiter) {
 	}
 }
 
+// SetLimit 就地更新上限，并立即重新调度。
+// 上限为 0 表示不再限流，所有等待者立即放行。
+func (l *Limiter) SetLimit(rpm int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.limit = rpm
+	l.dispatch(time.Now())
+}
+
 // WindowCount 返回当前窗口内的放行次数。
 func (l *Limiter) WindowCount() int {
 	l.mu.Lock()
