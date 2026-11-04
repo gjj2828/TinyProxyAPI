@@ -19,6 +19,7 @@ TinyProxyAPI 的核心优势在于**透传**——除了必须替换的 Header �
 - **多协议** - 支持 `responses`（`/v1/responses`、`/v1/responses/input_tokens`）、`openai`（`/v1/chat/completions`）、`anthropic`（`/v1/messages`、`/v1/messages/count_tokens`）三种协议端点，请求按原格式透传到上游同名端点
 - **灵活路由** - 模型名全量匹配，通过 TOML 配置；可按协议覆盖，让同一模型在不同协议下走不同平台
 - **平台抽象** - 同一平台的多个模型共享 base_url 和 api_key
+- **平台限流** - 可选为平台配置 `rpm`（每分钟请求数）；超额的请求在代理内部排队，不会返回 429
 - **热重载** - 改完 `config.toml` 保存即生效（基于 fsnotify 跨平台监听）；Linux/Mac 也可发 SIGHUP 触发
 - **自动初始化** - 未检测到配置文件时自动生成默认 `config.toml`，并调起关联编辑器引导配置
 - **系统托盘** - Windows 运行时隐藏控制台窗口，通过托盘图标管理程序（显示/隐藏日志窗口、打开配置文件、退出）
@@ -41,7 +42,7 @@ addr = ":3178"
 platform = "openai"
 
 [platforms]
-"openai" = { base_url = "https://api.openai.com", api_key = "sk-your-key" }
+"openai" = { base_url = "https://api.openai.com", api_key = "sk-your-key", rpm = 60 }
 "anthropic" = { base_url = "https://api.anthropic.com", api_key = "sk-ant-your-key" }
 
 [models]
@@ -63,6 +64,25 @@ platform = "openai"
 
 > ⚠️ **TOML 坑**：`allowed_keys` 是顶层 key，必须放在**所有 `[table]` 之前**。
 > 如果写在 `[default]` 之后，它会被归入 `[default]` 表，但由于 `DefaultConfig` 结构体没有 `AllowedKeys` 字段，这个值会被**静默忽略**，导致所有客户端 key 都被白名单拒绝、代理返回 401 `invalid api key`。
+
+### 平台限流（RPM）
+
+给平台加上可选的 `rpm`（每分钟请求数）后，代理会在本地把超额的请求排队，保证**任意滚动 60 秒窗口内发往上游的请求数不超过 `rpm`**——这正是上游账号配额的判定方式，因此不会触发上游 429。
+
+- **平台级配额**：路由到同一平台的所有模型、所有客户端 api_key 共用这一份配额（它们对应的是上游同一个 api_key）。
+- **一直等，不拒绝**：超额的请求在代理内部按先进先出排队，直到窗口腾出空位才发往上游。代理不会因为排队而返回 429。
+- **不写 `rpm` 就是不限流**：行为与不加这个配置时完全一样，`rpm = 0` 亦然。
+- **只统计真正发往上游的请求**：本地鉴权失败（401）、模型未配置（404）、body 解析失败（400）都不占用配额。
+- **客户端断开**：等待期间客户端断开连接的请求会退出队列，不占用配额。
+- **热重载**：改完 `config.toml` 保存即生效。调整上限不会清空已用配额，因此调小上限不会让请求突然涌向上游。
+
+```toml
+[platforms]
+# 该平台共享 60 次/分钟的配额，超出的请求在代理内部排队
+"openai" = { base_url = "https://api.openai.com", api_key = "sk-your-key", rpm = 60 }
+```
+
+> `rpm` 必须是非负整数；写成负数会导致配置加载失败并弹出错误提示。
 
 ### 运行
 

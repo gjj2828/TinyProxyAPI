@@ -17,6 +17,7 @@ Different API proxy providers offer different model routing options at different
 - **Multi-Protocol** - Supports `responses` (`/v1/responses`, `/v1/responses/input_tokens`), `openai` (`/v1/chat/completions`), and `anthropic` (`/v1/messages`, `/v1/messages/count_tokens`) endpoints, forwarding each request unchanged to the same upstream endpoint
 - **Flexible Routing** - Full model name matching via TOML configuration; per-protocol override lets the same model route to different platforms per protocol
 - **Platform Abstraction** - Multiple models on the same platform share base_url and api_key
+- **Platform Rate Limit** - Optionally set `rpm` (requests per minute) per platform; excess requests queue inside the proxy instead of getting a 429
 - **Hot Reload** - Changes to `config.toml` take effect on save (via cross-platform fsnotify); Linux/Mac can also trigger with SIGHUP
 - **Auto-Initialization** - Automatically creates a default `config.toml` if missing and opens it in your editor
 - **System Tray** - On Windows, hides the console window and manages the program via tray icon (show/hide log window, open config file, exit)
@@ -39,7 +40,7 @@ addr = ":3178"
 platform = "openai"
 
 [platforms]
-"openai" = { base_url = "https://api.openai.com", api_key = "sk-your-key" }
+"openai" = { base_url = "https://api.openai.com", api_key = "sk-your-key", rpm = 60 }
 "anthropic" = { base_url = "https://api.anthropic.com", api_key = "sk-ant-your-key" }
 
 [models]
@@ -61,6 +62,25 @@ platform = "openai"
 
 > ⚠️ **TOML Gotcha**: `allowed_keys` is a top-level key and must be placed **before all `[table]` sections**.
 > If placed after `[default]`, it gets grouped into the `[default]` table, but since the `DefaultConfig` struct has no `AllowedKeys` field, the value is **silently ignored**, causing all client keys to be rejected by the whitelist and the proxy returns 401 `invalid api key`.
+
+### Platform Rate Limit (RPM)
+
+Adding an optional `rpm` (requests per minute) to a platform makes the proxy queue excess requests locally, so that **no rolling 60-second window ever sends more than `rpm` requests upstream**—exactly how upstream account quotas are counted, so upstream 429s are avoided.
+
+- **Platform-level quota**: every model routed to the platform and every client API key share the same quota (they all map to the same upstream API key).
+- **Wait, never reject**: excess requests queue inside the proxy in FIFO order and are forwarded only once the window frees up. The proxy never returns 429 because of queueing.
+- **No `rpm` means unlimited**: behavior is identical to not configuring it; `rpm = 0` is the same.
+- **Only requests actually sent upstream count**: local auth failures (401), unconfigured models (404) and malformed bodies (400) never consume quota.
+- **Client disconnects**: a request whose client disconnects while waiting leaves the queue without consuming quota.
+- **Hot reload**: changes to `config.toml` take effect on save. Adjusting the limit never clears the already-used quota, so lowering it will not suddenly flood the upstream.
+
+```toml
+[platforms]
+# This platform shares a 60 requests/minute quota; excess requests queue inside the proxy
+"openai" = { base_url = "https://api.openai.com", api_key = "sk-your-key", rpm = 60 }
+```
+
+> `rpm` must be a non-negative integer; a negative value makes config loading fail with an error dialog.
 
 ### Running
 
