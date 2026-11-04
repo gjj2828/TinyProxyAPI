@@ -12,10 +12,10 @@ const DefaultWindow = 60 * time.Second
 
 // Result 是一次申请槽位的结果，供调用方决定是否打日志。
 type Result struct {
-	Waited      bool
-	WaitedFor   time.Duration
-	WindowCount int
-	QueueLen    int
+	Waited      bool          // 是否发生过排队等待
+	WaitedFor   time.Duration // 排队时长（未排队时为 0）
+	WindowCount int           // 放行时窗口内的计数（含本次放行）
+	QueueLen    int           // 放行后剩余的等待队列长度
 }
 
 // waiter 是一个等待中的请求。
@@ -49,8 +49,17 @@ func NewLimiter(window time.Duration, rpm int) *Limiter {
 
 // Acquire 申请一个槽位。额度充足时立即返回；额度耗尽时排队等待，
 // 直到窗口腾出空位或 ctx 被取消。
+//
+// 若进入时 ctx 已经被取消，一律返回 ctx.Err()，既不占用配额也不放行：
+// 这种请求不会再打到上游，不应计入窗口统计。
 func (l *Limiter) Acquire(ctx context.Context) (Result, error) {
 	l.mu.Lock()
+	// 先看 ctx 是否已取消：已取消的请求不会真正发往上游，
+	// 不能占用配额（否则等于凭空少发一次 RPM）。
+	if err := ctx.Err(); err != nil {
+		l.mu.Unlock()
+		return Result{}, err
+	}
 	if l.limit <= 0 {
 		// 不限流：不记录任何时间戳，直接放行。
 		l.mu.Unlock()
@@ -79,6 +88,8 @@ func (l *Limiter) Acquire(ctx context.Context) (Result, error) {
 	defer l.mu.Unlock()
 	if w.released {
 		// 已放行（与取消几乎同时发生）：按「已放行」处理，槽位已占用。
+		// 先 prune 再取长度，保证 WindowCount 与 WindowCount() 的语义一致。
+		l.prune(time.Now())
 		return Result{
 			Waited:      true,
 			WaitedFor:   time.Since(w.enqueuedAt),
@@ -133,6 +144,12 @@ func (l *Limiter) dispatch(now time.Time) {
 
 // arm 把定时器对准「最旧一条放行滑出窗口」的时刻。
 // 调用方必须持有锁。
+//
+// 注意：对已经触发过的 time.AfterFunc 调用 Reset 会再调度一次回调，
+// 该回调可能与上一次运行并发发生。这在本实现里是安全的——
+// onTimer 与 arm 都在同一把锁下运行，dispatch 会重新 prune，
+// 并且只在「len(l.hits) < l.limit」时才放行，因此绝不会超发。
+// 但正确性依赖这个不变量：改动 dispatch 时必须保持它。
 func (l *Limiter) arm(now time.Time) {
 	if len(l.waiters) == 0 || len(l.hits) == 0 {
 		l.stopTimer()
