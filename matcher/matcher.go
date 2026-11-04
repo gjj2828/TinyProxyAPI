@@ -37,6 +37,11 @@ func (m *Matcher) Match(protocol, model string) (*config.Platform, error) {
 	if !ok {
 		return nil, ErrPlatformNotFound
 	}
+	// 填充平台 id：handler 需要用它去查限流器。
+	// 这里填而不是在 config.LoadConfig 里填，是因为测试等场景会手工构造
+	// config.Config 绕过 LoadConfig，由 LoadConfig 填会得到空 id，
+	// 导致所有平台共用同一个限流桶。
+	platform.ID = platformID
 	return &platform, nil
 }
 

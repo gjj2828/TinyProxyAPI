@@ -78,6 +78,24 @@ func TestMatcher_MatchProtocolOverride(t *testing.T) {
 	}
 }
 
+func TestMatch_FillsPlatformID(t *testing.T) {
+	cfg := &config.Config{
+		Platforms: map[string]config.Platform{
+			"openai": {BaseURL: "https://api.openai.com", APIKey: "sk-x"},
+		},
+		Models: map[string]string{"gpt-4o": "openai"},
+	}
+	m := NewMatcher(cfg)
+
+	p, err := m.Match("openai", "gpt-4o")
+	if err != nil {
+		t.Fatalf("Match 失败: %v", err)
+	}
+	if p.ID != "openai" {
+		t.Errorf("期望 platform ID=openai，实际 %q", p.ID)
+	}
+}
+
 func TestMatcher_GetAllowedKeys(t *testing.T) {
 	cfg := &config.Config{
 		Default: config.DefaultConfig{
