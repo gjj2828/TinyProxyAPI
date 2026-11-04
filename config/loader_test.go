@@ -110,3 +110,51 @@ func TestLoadConfig_ModelsByProtocol(t *testing.T) {
 		t.Errorf("did not expect claude-sonnet-4 in flat Models")
 	}
 }
+
+func TestLoadConfig_PlatformRPM(t *testing.T) {
+	content := `
+[platforms]
+"limited" = { base_url = "https://a.example.com", api_key = "sk-a", rpm = 60 }
+"unlimited" = { base_url = "https://b.example.com", api_key = "sk-b" }
+`
+	tmpfile, err := os.CreateTemp("", "config-*.toml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(tmpfile.Name())
+	if _, err := tmpfile.WriteString(content); err != nil {
+		t.Fatal(err)
+	}
+	tmpfile.Close()
+
+	cfg, err := LoadConfig(tmpfile.Name())
+	if err != nil {
+		t.Fatalf("LoadConfig failed: %v", err)
+	}
+	if got := cfg.Platforms["limited"].RPM; got != 60 {
+		t.Errorf("期望 limited 的 rpm=60，实际 %d", got)
+	}
+	if got := cfg.Platforms["unlimited"].RPM; got != 0 {
+		t.Errorf("缺省 rpm 应为 0，实际 %d", got)
+	}
+}
+
+func TestLoadConfig_NegativeRPMFails(t *testing.T) {
+	content := `
+[platforms]
+"bad" = { base_url = "https://a.example.com", api_key = "sk-a", rpm = -1 }
+`
+	tmpfile, err := os.CreateTemp("", "config-*.toml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(tmpfile.Name())
+	if _, err := tmpfile.WriteString(content); err != nil {
+		t.Fatal(err)
+	}
+	tmpfile.Close()
+
+	if _, err := LoadConfig(tmpfile.Name()); err == nil {
+		t.Fatal("rpm 为负数时 LoadConfig 应报错")
+	}
+}

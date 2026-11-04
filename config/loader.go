@@ -31,6 +31,12 @@ type DefaultConfig struct {
 type Platform struct {
 	BaseURL string `toml:"base_url"`
 	APIKey  string `toml:"api_key"`
+	// RPM 是该平台每分钟允许的请求数（严格滚动 60 秒窗口）。
+	// 0 或缺省表示不限流；负数是配置错误。
+	RPM int `toml:"rpm"`
+	// ID 是该平台在 [platforms] 中的 key，由 matcher 填充。
+	// 带 toml:"-" 以免 go-toml 把平台表里的 id key 当成配置解析。
+	ID string `toml:"-"`
 }
 
 // rawConfig 用于解析 config.toml。
@@ -62,6 +68,13 @@ func LoadConfig(path string) (*Config, error) {
 		Platforms:        raw.Platforms,
 		Models:           make(map[string]string),
 		ModelsByProtocol: make(map[string]map[string]string),
+	}
+
+	// rpm 为负数是配置错误：静默按 0（不限流）处理会让限流形同虚设。
+	for id, p := range cfg.Platforms {
+		if p.RPM < 0 {
+			return nil, fmt.Errorf("config: [platforms].%s.rpm must not be negative, got %d", id, p.RPM)
+		}
 	}
 
 	for key, val := range raw.Models {
