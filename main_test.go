@@ -108,10 +108,14 @@ func TestApplyLimits_SyncsRPMToRegistry(t *testing.T) {
 	cfg := &config.Config{
 		Platforms: map[string]config.Platform{
 			"p": {BaseURL: "http://127.0.0.1:1", APIKey: "sk-x", RPM: 1},
-			"q": {BaseURL: "http://127.0.0.1:1", APIKey: "sk-y"},
 		},
 	}
-	reg := limiter.NewRegistry(200 * time.Millisecond)
+	// 窗口取 1s（而非 200ms）：本用例要求「第一条 hit 在第二次申请时仍在窗口内」，
+	// 200ms 窗口要求两次 Acquire 之间不发生超过 200ms 的调度停顿
+	// （GC 停顿 / CPU 限流），否则首条 hit 滑出窗口、第二次申请走快路径而假失败。
+	// 窗口放大不损失区分力：空实现变异下限流器仍以 999 建立，第二次照样不排队。
+	// 代价是第二次申请会真的阻塞约一个窗口长度（1s）。
+	reg := limiter.NewRegistry(1 * time.Second)
 	applyLimits(cfg, reg)
 
 	// p 的上限是 1：第二次申请应当排队。
@@ -121,6 +125,9 @@ func TestApplyLimits_SyncsRPMToRegistry(t *testing.T) {
 	// 不存在时才用传入的 rpm 创建。若 applyLimits 没有把上限推进去，
 	// 限流器就不会存在，Acquire 会拿 999 建限流器，第二次申请便不会排队，
 	// 测试因此能区分「上限真的被推入注册表」与「applyLimits 是空实现」。
+	//
+	// 注：RPM 省略（等价于 0 → 不限流）的语义由
+	// TestApplyLimits_ZeroRPMReleasesQueuedRequests 覆盖，此处不再重复声明。
 	const probeRPM = 999
 	if _, err := reg.Acquire(context.Background(), "p", probeRPM); err != nil {
 		t.Fatal(err)
