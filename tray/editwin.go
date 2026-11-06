@@ -74,11 +74,14 @@ func editGetTextUnits(e editor) []uint16 {
 //
 // wParam 传 1（"替换选区"）：这样插入后光标会落在新文本末尾，
 // 连续调用即是"往末尾追加"。
+//
+// **空串是"删除选区"的关键路径**：截断时正是靠 editReplaceSel(e, "") 把被
+// 丢弃的前缀从控件里删掉，因此这里绝不能因为 s 为空就跳过发送消息。
+//
+// editUTF16 永远返回至少 4 个码元（正文 + NUL 终止符 + 预留的 0），
+// 所以 &buf[0] 一定有效，不需要额外的空切片判断。
 func editReplaceSel(e editor, s string) {
 	buf := editUTF16(s)
-	if len(buf) == 0 {
-		return
-	}
 	e.SendMessage(win.EM_REPLACESEL, 1, uintptr(unsafe.Pointer(&buf[0])))
 }
 
