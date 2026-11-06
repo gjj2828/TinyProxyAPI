@@ -1,6 +1,7 @@
 package logfile
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -200,6 +201,64 @@ func TestSetLimitsShrinkingKeepConvergesFileCount(t *testing.T) {
 		if got := countLogFiles(t, path); got > newKeep {
 			t.Errorf("再次轮转后磁盘文件数应 <= %d，实际 %d", newKeep, got)
 		}
+	}
+}
+
+// TestRotateFailureIsIdentifiable 验证轮转失败**可被识别**，
+// 且识别之后仍然满足「数据已落盘、写入器仍可用」。
+//
+// 可识别性是调用方（main 的 logSink）区分「轮转失败」与「写入失败」的依据：
+// 只有写入失败才意味着数据真的丢了，才需要考虑放弃文件日志。
+func TestRotateFailureIsIdentifiable(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "tinyproxyapi.log")
+	w, err := New(path, 50, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+
+	if _, err := w.Write([]byte(strings.Repeat("a", 40))); err != nil {
+		t.Fatal(err)
+	}
+
+	// 占用 .1：Windows 上被打开的文件不允许改名，轮转必然失败。
+	lock, err := os.OpenFile(path+".1", os.O_CREATE|os.O_RDWR, 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	n, err := w.Write([]byte(strings.Repeat("b", 40)))
+	if err == nil {
+		t.Fatal("备份被占用时轮转应返回错误")
+	}
+	var re *RotateError
+	if !errors.As(err, &re) {
+		t.Fatalf("轮转失败应能被 errors.As 识别为 *RotateError，实际 %v", err)
+	}
+	if re == nil || re.Err == nil {
+		t.Error("RotateError 应保留底层错误")
+	}
+	if !strings.Contains(err.Error(), "轮转失败") {
+		t.Errorf("错误文案应说明是轮转失败，实际 %q", err.Error())
+	}
+
+	// 数据确实已落盘：轮转失败不影响本次写入。
+	if n != 40 {
+		t.Errorf("轮转失败后仍应把内容追加到当前文件，n = %d, want 40", n)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) != 80 {
+		t.Errorf("当前文件应为 80 字节（旧 40 + 新 40），实际 %d", len(data))
+	}
+
+	// 写入器仍可用：占用解除后轮转与写入恢复正常。
+	lock.Close()
+	if _, err := w.Write([]byte(strings.Repeat("c", 40))); err != nil {
+		t.Errorf("轮转失败后写入器应仍可用: %v", err)
 	}
 }
 

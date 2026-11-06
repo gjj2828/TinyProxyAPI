@@ -1,10 +1,12 @@
 package main
 
 import (
+	"errors"
 	"log"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -54,8 +56,17 @@ func TestLogSinkWritesToWindowAndFile(t *testing.T) {
 	}
 }
 
-func TestLogSinkFileFailureFallsBackToWindowOnly(t *testing.T) {
+// TestLogSinkKeepsFileAfterSingleWriteFailure 锁定「单次写失败不放弃文件日志」。
+//
+// 规格 C：写入中途失败 → 记一次告警，之后继续尝试；**若持续失败才放弃**
+// 文件日志。因此单次失败只能告警，文件必须留着继续用；
+// 连续失败达到 logFileFailureThreshold 次才关闭并降级为「只写窗口」。
+//
+// 这条测试替换了原先"一次失败就放弃"的旧断言：旧行为与规格 C 冲突，
+// 也会让一次偶发错误（磁盘瞬时繁忙）永久关掉文件日志。
+func TestLogSinkKeepsFileAfterSingleWriteFailure(t *testing.T) {
 	sink, win, _ := newTestSink(t)
+	defer sink.Close()
 	sink.file.Close() // 让后续写入失败
 
 	done := make(chan struct{})
@@ -70,11 +81,192 @@ func TestLogSinkFileFailureFallsBackToWindowOnly(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Write 挂住了——失败上报很可能走了 log 包（死锁）")
 	}
-	if sink.file != nil {
-		t.Error("文件写失败后应放弃文件日志")
+
+	if sink.file == nil {
+		t.Error("单次写失败不应放弃文件日志（规格 C：持续失败才放弃）")
 	}
 	if !strings.Contains(strings.Join(win.texts, ""), "log file write failed") {
 		t.Errorf("应向窗口报告文件写失败，实际 %q", win.texts)
+	}
+
+	// 连续失败达到阈值后才放弃文件日志：此刻已失败 1 次，
+	// 再失败 1 次仍未到阈值。
+	if _, err := sink.Write([]byte("still failing\n")); err != nil {
+		t.Fatal(err)
+	}
+	if sink.file == nil {
+		t.Errorf("连续失败 2 次不应放弃文件日志（阈值 %d）", logFileFailureThreshold)
+	}
+	if _, err := sink.Write([]byte("still failing\n")); err != nil {
+		t.Fatal(err)
+	}
+	if sink.file != nil {
+		t.Errorf("连续失败 %d 次后应放弃文件日志", logFileFailureThreshold)
+	}
+}
+
+// fakeFileWriter 是 logFileWriter 的测试替身：可按需返回错误，并记录写入内容。
+type fakeFileWriter struct {
+	mu       sync.Mutex
+	writes   []string
+	failWith error
+	failing  bool
+	closed   bool
+}
+
+func (f *fakeFileWriter) Write(p []byte) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.writes = append(f.writes, string(p))
+	if f.failing {
+		if f.failWith != nil {
+			return 0, f.failWith
+		}
+		return 0, errors.New("fake write failure")
+	}
+	return len(p), nil
+}
+
+func (f *fakeFileWriter) Close() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.closed = true
+	return nil
+}
+
+func (f *fakeFileWriter) SetLimits(maxBytes int64, keep int) {}
+
+func (f *fakeFileWriter) snapshot() ([]string, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]string, len(f.writes))
+	copy(out, f.writes)
+	return out, f.closed
+}
+
+// TestLogSinkRotateFailureKeepsFileLogAlive 锁定「轮转失败不关闭文件日志」。
+//
+// 轮转失败时数据其实已经落盘，文件仍然可用——因此只告警、绝不关闭。
+// 告警文案必须与真正的写失败区分开（否则用户分不清发生了什么）。
+func TestLogSinkRotateFailureKeepsFileLogAlive(t *testing.T) {
+	fake := &fakeFileWriter{
+		failWith: &logfile.RotateError{Err: errors.New("备份文件被占用")},
+		failing:  true,
+	}
+	win := &fakeLogWindow{}
+	sink := &logSink{win: win, file: fake}
+
+	if _, err := sink.Write([]byte("first\n")); err != nil {
+		t.Fatal(err)
+	}
+
+	if sink.file == nil {
+		t.Fatal("轮转失败不应让文件日志被关闭")
+	}
+	if fake.closed {
+		t.Error("轮转失败不应关闭文件句柄")
+	}
+
+	joined := strings.Join(win.texts, "")
+	if !strings.Contains(joined, "rotate failed") {
+		t.Errorf("应向窗口报告轮转失败，实际 %q", win.texts)
+	}
+	if strings.Contains(joined, "log file write failed") {
+		t.Errorf("轮转失败的告警文案不应与写入失败混同，实际 %q", win.texts)
+	}
+
+	// 后续日志仍然写入文件。
+	fake.failing = false
+	if _, err := sink.Write([]byte("second\n")); err != nil {
+		t.Fatal(err)
+	}
+	writes, closed := fake.snapshot()
+	if closed {
+		t.Error("轮转失败后文件句柄不应被关闭")
+	}
+	if len(writes) != 2 {
+		t.Errorf("轮转失败后后续日志仍应写入文件，实际写入 %d 次", len(writes))
+	}
+}
+
+// TestLogSinkRealRotateFailureKeepsFileOpen 用**真实的** logfile.Writer 验证
+// 轮转失败不会让文件日志被关闭，且数据确实落盘。
+//
+// 制造轮转失败的方式：占住备份文件 path.1（Windows 上被打开的文件不允许改名）。
+func TestLogSinkRealRotateFailureKeepsFileOpen(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "tinyproxyapi.log")
+	w, err := logfile.New(path, 50, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	win := &fakeLogWindow{}
+	sink := &logSink{win: win, file: w, path: path}
+	defer sink.Close()
+
+	lock, err := os.OpenFile(path+".1", os.O_CREATE|os.O_RDWR, 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+
+	// 超过 50 字节 → 触发轮转 → 改名失败 → 轮转失败。
+	payload := strings.Repeat("z", 60)
+	if _, err := sink.Write([]byte(payload)); err != nil {
+		t.Fatal(err)
+	}
+
+	if sink.file == nil {
+		t.Fatal("轮转失败不应让文件日志被关闭")
+	}
+	joined := strings.Join(win.texts, "")
+	if !strings.Contains(joined, "rotate failed") {
+		t.Errorf("应向窗口报告轮转失败，实际 %q", win.texts)
+	}
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "zzz") {
+		t.Errorf("轮转失败时数据仍应落盘，实际内容 %q", data)
+	}
+}
+
+// TestLogSinkSuccessResetsFailureCount 锁定「中间的成功写入把连续失败计数清零」。
+//
+// 没有清零的话，两次失败 + 一次成功 + 两次失败就会被误判成"连续失败 5 次"，
+// 过早放弃文件日志。
+func TestLogSinkSuccessResetsFailureCount(t *testing.T) {
+	fake := &fakeFileWriter{failing: true}
+	win := &fakeLogWindow{}
+	sink := &logSink{win: win, file: fake}
+
+	// 两次失败。
+	for i := 0; i < 2; i++ {
+		sink.Write([]byte("failing\n"))
+	}
+	if sink.file == nil {
+		t.Fatal("两次失败不应放弃文件日志")
+	}
+
+	// 一次成功：计数清零。
+	fake.failing = false
+	sink.Write([]byte("ok\n"))
+
+	// 再两次失败：计数从 0 开始，仍未到阈值。
+	fake.failing = true
+	for i := 0; i < 2; i++ {
+		sink.Write([]byte("failing\n"))
+	}
+	if sink.file == nil {
+		t.Error("计数清零后，连续失败未达阈值，不应放弃文件日志")
+	}
+
+	// 第 3 次连续失败才放弃。
+	sink.Write([]byte("failing\n"))
+	if sink.file != nil {
+		t.Errorf("连续失败 %d 次后应放弃文件日志", logFileFailureThreshold)
 	}
 }
 

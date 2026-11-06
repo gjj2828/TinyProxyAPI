@@ -2,6 +2,7 @@ package main
 
 import (
 	_ "embed"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -236,10 +237,16 @@ func main() {
 				logWin.AppendText("warn: log file disabled: " + fileErr.Error() + "\n")
 			} else {
 				if _, markerErr := w.Write([]byte(logfile.StartupMarker(time.Now()))); markerErr != nil {
-					logWin.AppendText("warn: log file write failed: " + markerErr.Error() + "\n")
-					// 启动标记都写不进去，说明这个句柄不可用：关掉它并放弃文件日志，
-					// 否则每条日志都会先失败一次。
-					_ = w.Close()
+					if isRotateError(markerErr) {
+						// 轮转失败：内容其实已经落盘，文件仍然可用——只告警。
+						logWin.AppendText("warn: log file rotate failed (content still written): " +
+							markerErr.Error() + "\n")
+					} else {
+						logWin.AppendText("warn: log file write failed: " + markerErr.Error() + "\n")
+						// 启动标记都写不进去，说明这个句柄不可用：关掉它并放弃文件日志，
+						// 否则每条日志都会先失败一次。
+						_ = w.Close()
+					}
 				} else {
 					sink.file = w
 					sink.path = path
@@ -384,6 +391,27 @@ type logWindow interface {
 	SetMaxLines(n int)
 }
 
+// logFileWriter 是日志文件写入器需要的最小能力集合。
+//
+// 抽成接口是为了可测：轮转失败与写入失败的处理不同，而轮转失败只有在
+// *logfile.Writer 真的去轮转时才发生，用接口就能注入一个"专门返回轮转错误"
+// 的假实现，直接验证 sink 的分支。
+//
+// *logfile.Writer 天然满足本接口。
+type logFileWriter interface {
+	Write(p []byte) (int, error)
+	Close() error
+	SetLimits(maxBytes int64, keep int)
+}
+
+// logFileFailureThreshold 是「连续写失败多少次才放弃文件日志」的阈值。
+//
+// 规格 C：写入中途失败 → 记一次告警，之后继续尝试；若持续失败才放弃。
+// 单次失败就放弃会让一次偶发错误（磁盘瞬时繁忙、文件被短暂占用）永久
+// 关掉文件日志，因此这里要求连续失败 3 次；中间任何一次成功写入都会把
+// 计数清零。
+const logFileFailureThreshold = 3
+
 // logSink 实现 io.Writer，把每条日志同时送到日志窗口与日志文件。
 //
 // 两个出口**各写各的**，不用 io.MultiWriter 串起来：两边的失败处理不同
@@ -393,21 +421,31 @@ type logWindow interface {
 // 死锁红线：Write 内部**禁止调用任何 log.* 函数**。log 包在 out.Write 期间
 // 持有 outMu，同一个 goroutine 二次调用会自锁。失败上报只能直接写窗口控件。
 type logSink struct {
-	mu   sync.Mutex
-	win  logWindow
-	file *logfile.Writer
+	mu sync.Mutex
+	win logWindow
+	// file 是当前打开的日志文件；nil 表示文件日志已关闭（未启用或已放弃）。
+	file logFileWriter
 	path string
+	// failCount 是连续写失败的次数；成功写入一次即清零。
+	failCount int
 }
 
 // Write 把一条日志写到窗口与文件。
 //
 // 返回值恒为 len(p), nil：日志写失败不应让 log 包报错（那会把日志失败
-// 放大成调用方的错误）。文件写失败时把原因写进窗口并放弃文件日志
-// （s.file 置 nil），避免每条日志都刷一次错误；代理继续正常运行。
+// 放大成调用方的错误）。文件写失败时把原因写进窗口；**连续**失败达到
+// logFileFailureThreshold 次才放弃文件日志（关掉句柄并把 s.file 置 nil），
+// 单次失败只告警并继续尝试（规格 C）。代理继续正常运行。
 //
-// 锁的边界：窗口调用（AppendText / SetMaxLines）是向 UI 线程发消息的阻塞式
-// 远程调用，**不能**在持有 s.mu 时调用——否则「UI 线程写日志 → 等 s.mu」
-// 与「热重载持 s.mu → 等 UI 线程」会互锁。故窗口调用一律在锁外。
+// 轮转失败与写入失败分开处理：
+//   - 轮转失败（*logfile.RotateError）：本次内容**已经落盘**，文件仍然可用，
+//     因此只告警、绝不关闭文件；
+//   - 写入失败：数据真的丢了，按「连续 N 次才放弃」处理。
+//
+// 锁的边界：窗口调用（AppendText / SetMaxLines）现在是把整段逻辑投递到
+// UI 线程执行（walk 的 Synchronize，**不阻塞**），因此可以在锁外调用；
+// 即使将来换回阻塞式实现，也不应在持有 s.mu 时调用——否则「UI 线程写日志
+// → 等 s.mu」与「热重载持 s.mu → 等 UI 线程」会互锁。
 func (s *logSink) Write(p []byte) (int, error) {
 	if s == nil {
 		return len(p), nil
@@ -420,14 +458,29 @@ func (s *logSink) Write(p []byte) (int, error) {
 
 	s.mu.Lock()
 	var fileErr error
+	var rotateErr error
 	if s.file != nil {
 		// 文件侧独立做一次 CRLF 规范化。
-		if _, fileErr = s.file.Write([]byte(logfile.ToCRLF(string(p)))); fileErr != nil {
-			// 放弃文件日志，避免每条日志都刷一次错误。
-			// 失效的句柄必须先关掉再置 nil：Windows 上不关的话句柄会一直占用到
-			// 进程退出，用户届时连日志文件都删不掉。
-			_ = s.file.Close()
-			s.file = nil
+		_, err := s.file.Write([]byte(logfile.ToCRLF(string(p))))
+		switch {
+		case err == nil:
+			// 成功写入：连续失败计数清零。
+			s.failCount = 0
+		case isRotateError(err):
+			// 轮转失败：数据已落盘，文件仍可用——只告警，不关闭文件。
+			// 写入本身是成功的，连续失败计数照常清零。
+			rotateErr = err
+			s.failCount = 0
+		default:
+			// 真正的写失败：连续失败达到阈值才放弃文件日志。
+			fileErr = err
+			s.failCount++
+			if s.failCount >= logFileFailureThreshold {
+				// 失效的句柄必须先关掉再置 nil：Windows 上不关的话句柄会一直占用到
+				// 进程退出，用户届时连日志文件都删不掉。
+				_ = s.file.Close()
+				s.file = nil
+			}
 		}
 	}
 	s.mu.Unlock()
@@ -436,13 +489,25 @@ func (s *logSink) Write(p []byte) (int, error) {
 		// 失败上报只能走窗口：此处调用 log.* 会死锁（见类型注释）。
 		s.win.AppendText("warn: log file write failed: " + fileErr.Error() + "\n")
 	}
+	if rotateErr != nil && s.win != nil {
+		// 轮转失败单独告警，文案与"写入失败"区分开：内容已经落盘，
+		// 文件日志仍在继续工作。
+		s.win.AppendText("warn: log file rotate failed (content still written): " +
+			rotateErr.Error() + "\n")
+	}
 
 	return len(p), nil
 }
 
+// isRotateError 判断 err 是否是「轮转失败」。
+func isRotateError(err error) bool {
+	var re *logfile.RotateError
+	return errors.As(err, &re)
+}
+
 // Apply 按新配置调整日志出口，用于配置热重载。
 //
-// 窗口行数上限立刻生效（窗口侧会立即裁剪）。文件侧：
+// 窗口行数上限立即生效（窗口侧会把裁剪动作投递给 UI 线程执行）。文件侧：
 //   - log_to_file = false：关闭文件并置 nil，此后不再写文件；
 //   - log_to_file = true：文件没开就按 path 打开，已开则只改轮转参数
 //     （SetLimits 在下次轮转时生效，不重建文件）。
@@ -471,6 +536,7 @@ func (s *logSink) Apply(cfg config.LogConfig) {
 			// 关闭失败要被看到：句柄没释放的话用户可能删不掉日志文件。
 			closeErr = s.file.Close()
 			s.file = nil
+			s.failCount = 0
 		}
 	case s.file != nil:
 		// 单文件上限与保留份数在下次轮转时生效，故只更新参数、不重建文件。
@@ -492,6 +558,7 @@ func (s *logSink) Apply(cfg config.LogConfig) {
 			break
 		}
 		s.file = w
+		s.failCount = 0
 	}
 	s.mu.Unlock()
 

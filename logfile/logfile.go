@@ -72,6 +72,40 @@ func DefaultPath() (string, error) {
 	return filepath.Join(dir, "tinyproxyapi.log"), nil
 }
 
+// RotateError 表示**轮转**失败。
+//
+// 轮转失败与写入失败必须能区分：轮转失败时本次内容**已经落盘**（写到了当前
+// 文件里），写入通道仍然是好的；只有写入失败才意味着数据真的丢了。
+// 调用方（main 的 logSink）据此决定是"只告警、继续写"还是"连续失败后放弃
+// 文件日志"。
+//
+// 用 errors.As 识别：
+//
+//	var re *logfile.RotateError
+//	if errors.As(err, &re) { /* 轮转失败 */ }
+//
+// 本包**不调用 log 包**（会与 outMu 形成死锁），失败信息只通过返回值传递。
+type RotateError struct {
+	// Err 是底层的轮转错误。
+	Err error
+}
+
+// Error 实现 error 接口。
+func (e *RotateError) Error() string {
+	if e == nil || e.Err == nil {
+		return "logfile: 轮转失败"
+	}
+	return "logfile: 轮转失败: " + e.Err.Error()
+}
+
+// Unwrap 让 errors.Is / errors.As 能继续看到底层错误。
+func (e *RotateError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
 // Writer 是按体积轮转的日志文件写入器。
 //
 // 备份命名为 path.1、path.2……，当前文件就是 path 本身。keep 是「含当前文件的
@@ -108,6 +142,10 @@ func New(path string, maxBytes int64, keep int) (*Writer, error) {
 	}
 
 	// 续写时不能把已有内容算丢：以文件当前大小作为起始大小。
+	//
+	// Stat 失败时按 0 处理（下次写入触发轮转即可纠正），**有意不记日志**：
+	// 本包不能 import log（log 包的输出会经过 logSink，而 logSink 内部再调
+	// log.* 会自锁），失败信息只能通过返回值传递。
 	size := int64(0)
 	if st, statErr := file.Stat(); statErr == nil {
 		size = st.Size()
@@ -136,8 +174,10 @@ func openLog(path string) (*os.File, error) {
 // 写入前先判断是否需要轮转：maxBytes > 0 且「当前大小 + 本次写入长度」超过上限时，
 // 先轮转再写。写入失败返回错误，绝不 panic、也不吞掉错误。
 //
-// 轮转失败（例如备份文件被其它进程占用）时：轮转错误照常返回给调用方，
-// 但内容仍会追加到当前文件——轮转失败不应让日志就此停摆。
+// 轮转失败（例如备份文件被其它进程占用）时：**内容仍会追加到当前文件**
+// （数据没有丢），返回的错误是 *RotateError，可用 errors.As 识别。
+// 调用方据此只告警、继续写——轮转失败不应让日志就此停摆。
+// 若轮转失败的同时写入也失败，则返回写入错误（那才是真的丢数据）。
 func (w *Writer) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -151,13 +191,14 @@ func (w *Writer) Write(p []byte) (int, error) {
 
 	if w.maxBytes > 0 && w.size+int64(len(p)) > w.maxBytes {
 		if rotErr := w.rotate(); rotErr != nil {
-			// 轮转失败：写入通道已尽力恢复（见 recover），本次内容仍追加到当前文件，
-			// 轮转错误照常返回给调用方，不吞掉。
+			// 轮转失败：写入通道已尽力恢复（见 recover），本次内容仍追加到当前文件。
 			n, wErr := w.writeLocked(p)
 			if wErr != nil {
+				// 写入也失败：这次是真的丢数据，返回写入错误（而不是轮转错误）。
 				return n, wErr
 			}
-			return n, rotErr
+			// 数据已落盘，只有轮转失败——用 RotateError 标明区别。
+			return n, &RotateError{Err: rotErr}
 		}
 	}
 
@@ -187,11 +228,16 @@ func (w *Writer) writeLocked(p []byte) (int, error) {
 // 保证写入通道不会因为一次失败的轮转而永久失效。
 func (w *Writer) rotate() error {
 	if w.file != nil {
-		if err := w.file.Close(); err != nil {
+		// 先把句柄摘下来再 Close：Close 失败时若还留着 w.file，
+		// recover() 会因为 "w.file != nil" 直接返回，写入器就永久停在
+		// "文件已关闭但还挂着句柄"的状态，后续写入全部失败。
+		old := w.file
+		w.file = nil
+		if err := old.Close(); err != nil {
+			// 关闭失败：尽力用 APPEND 重开当前文件，保证写入通道不失效。
 			w.recover()
 			return fmt.Errorf("logfile: 关闭日志文件 %s 失败: %w", w.path, err)
 		}
-		w.file = nil
 	}
 
 	if err := w.rotateFiles(); err != nil {
@@ -256,6 +302,8 @@ func (w *Writer) recover() {
 		return
 	}
 	w.file = file
+	// Stat 失败时保留原 size（宁可多算一点导致提前轮转，也不要把已有内容
+	// 算丢）。同样**有意不记日志**：本包不能 import log，原因见 New。
 	if st, statErr := file.Stat(); statErr == nil {
 		w.size = st.Size()
 	}
