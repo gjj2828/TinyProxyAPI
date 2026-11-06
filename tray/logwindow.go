@@ -38,6 +38,34 @@ type LogWindow struct {
 	// Closing 处理里，main.go 无从察觉；不回调的话托盘菜单的"显示日志"
 	// 勾选框会停留在已勾选状态。
 	onHidden func()
+	// exec 是「把一段逻辑放到 UI 线程执行」的执行缝，仅用于单测。
+	//
+	// 非 nil 时 AppendText / SetMaxLines 的全部逻辑都交给它执行（单测用它
+	// 把回调投递到一个专用 goroutine，模拟 UI 线程）；nil 时按 onUIThread 的
+	// 规则走：MainWindow 存在则用 walk 的 Synchronize，否则就地同步执行。
+	exec func(func())
+}
+
+// onUIThread 把 f 交给 UI 线程执行。
+//
+// 三条路径：
+//   - exec 非 nil：走单测执行缝；
+//   - MainWindow 非 nil：走 walk 的 Synchronize——它把 f 入队后 PostMessage
+//     唤醒消息循环，**调用方不阻塞**；回调由该窗口所属 WindowGroup 的消息
+//     循环（RunSynchronized）在 group 所在线程上按 FIFO 执行。
+//     日志窗口与托盘窗口在同一个 OS 线程创建（walk 初始化时
+//     runtime.LockOSThread），因此属于同一个 group，由托盘窗口的 Run() 驱动。
+//   - 两者都没有（单测替身）：就地同步执行，调用方阻塞到 f 返回。
+func (lw *LogWindow) onUIThread(f func()) {
+	if lw.exec != nil {
+		lw.exec(f)
+		return
+	}
+	if lw.MainWindow != nil {
+		lw.MainWindow.Synchronize(f)
+		return
+	}
+	f()
 }
 
 func ShowLogWindow() (*LogWindow, error) {
@@ -120,6 +148,22 @@ func ShowLogWindow() (*LogWindow, error) {
 // 当成**一行**渲染，只在窗口宽度不够时才被迫折行——屏幕上就变成
 // "时间戳粘在上一行末尾"。规范化后每条日志各占一行。
 //
+// 线程模型（本包的核心约定，务必先读）：
+//
+//   - **所有窗口状态变更都发生在 UI 线程**。账本（led）、上限（maxLines）、
+//     控件内容与视口位置只被 UI 线程读写，因此不需要任何锁，也不存在
+//     "账本算出的 cut 与控件实际内容不匹配"这类竞态。
+//   - AppendText 与 SetMaxLines **不阻塞调用方**：它们把整段逻辑交给
+//     onUIThread（生产环境即 walk 的 Synchronize，异步入队），由 UI 线程
+//     串行执行。调用方（通常是日志 goroutine）立即返回。
+//   - 之所以**不能**改成"加一把贯穿 SendMessage 的互斥锁"：UI 线程在托盘
+//     回调里会调 log.Printf（见 main.go），加了锁就形成"UI 线程等锁 /
+//     日志 goroutine 等 UI 线程"的新互锁。
+//   - 副作用是好的：日志 goroutine 不再为写一条日志而阻塞等待 UI 线程，
+//     规格书风险表里那条既有的「outMu ↔ UI 线程」互锁窗口因此**被缩小**。
+//     （规格书风险表写的是"本次不改变该模型"，那是针对加锁方案的表述；
+//     这里改的是"谁在哪个线程改状态"，比原模型更安全。）
+//
 // 追加要走固定的七步（顺序不能调换）：
 //
 //  1. 换行规范化；
@@ -133,22 +177,22 @@ func ShowLogWindow() (*LogWindow, error) {
 // 第 2、6 步是"跟随底部"的关键：控件自己的自动滚动行为随窗口可见性变化，
 // 不可依赖（窗口一隐藏再显示，视口就漂了），所以视口位置由本方法显式接管。
 //
-// 线程模型：本方法（以及 SetMaxLines）全部通过向控件发消息来读写状态，
-// 因此从日志 goroutine 调用时，这些消息都是**跨线程阻塞式远程消息**。
-// 这一点对 editIsAtBottom 同样成立：它走 GetScrollInfo，而 GetScrollInfo 会向
-// 控件发 SBM_GETSCROLLINFO（控件不处理该消息时调用直接失败），并不是"只读
-// 内存、不发消息"的轻量查询。这与既有的 walk.TextEdit.AppendText 同属一个
-// 模型，本次不改变它。
+// 第 2 步里的 editIsAtBottom 走 GetScrollInfo，会向控件发
+// SBM_GETSCROLLINFO——它不是"只读内存、不发消息"的轻量查询，
+// 只是这条消息现在只在 UI 线程内部发出，不再是跨线程的远程消息。
 func (lw *LogWindow) AppendText(text string) {
 	if lw.edit == nil {
 		return
 	}
+	lw.onUIThread(func() { lw.appendTextOnUI(text) })
+}
 
+// appendTextOnUI 是 AppendText 的实际实现，**只在 UI 线程执行**。
+func (lw *LogWindow) appendTextOnUI(text string) {
 	// 1. 换行规范化。写入控件的文本与入账的文本必须是同一个字符串。
 	text = toCRLF(text)
 
-	// 2. 记录变更前状态。editIsAtBottom 内部会发 SBM_GETSCROLLINFO，
-	// 与本方法的其他消息一样是跨线程远程消息。
+	// 2. 记录变更前状态。
 	wasAtBottom := editIsAtBottom(lw.edit)
 	oldFirst := editFirstVisibleLine(lw.edit)
 	selS, selE := editGetSelection(lw.edit)
@@ -163,7 +207,7 @@ func (lw *LogWindow) AppendText(text string) {
 	lw.led.append(text)
 
 	// 5. 超限时截断。截断会再次调整选区，并给出视口的落点。
-	removed, _, _ := lw.truncateIfNeeded(oldFirst, selS, selE)
+	removed := lw.truncateIfNeeded(oldFirst, selS, selE)
 
 	// 6. 视口归位。
 	target := oldFirst - removed
@@ -178,23 +222,24 @@ func (lw *LogWindow) AppendText(text string) {
 // 裁剪方式：把要丢掉的**前缀**一次性删掉（EM_SETSEL(0, cut) + EM_REPLACESEL("")），
 // 只需两条消息，与被删的行数无关。
 //
-// 返回值：
-//   - removedDisplayLines：被删掉的**显示行**数。用控件自己的显示行计数差
-//     （裁剪前后的 EM_GETLINECOUNT 之差）得出，不自己推算软换行；
-//   - newSelS / newSelE：修正后的选区。
+// 返回值 removedDisplayLines 是被删掉的**显示行**数：用控件自己的显示行计数差
+// （裁剪前后的 EM_GETLINECOUNT 之差）得出，不自己推算软换行。
+//
+// 修正后的选区直接写回控件，不外传——调用方并不关心它。
 //
 // oldFirst 是变更前的视口首行（显示行号）：前缀被裁掉后，视口要跟着上移
 // 同样的行数，用户正在看的那段内容才不会被顶走。
-func (lw *LogWindow) truncateIfNeeded(oldFirst, selS, selE int) (removedDisplayLines int, newSelS, newSelE int) {
-	newSelS, newSelE = selS, selE
+//
+// 只在 UI 线程调用（见 AppendText 的线程模型说明）。
+func (lw *LogWindow) truncateIfNeeded(oldFirst, selS, selE int) (removedDisplayLines int) {
 	if lw.maxLines <= 0 {
 		// 0 表示不限制。
-		return 0, newSelS, newSelE
+		return 0
 	}
 
 	cut, _, ok := lw.led.trim(lw.maxLines)
 	if !ok {
-		return 0, newSelS, newSelE
+		return 0
 	}
 
 	before := editLineCount(lw.edit)
@@ -207,9 +252,8 @@ func (lw *LogWindow) truncateIfNeeded(oldFirst, selS, selE int) (removedDisplayL
 	}
 
 	// 选区：整体落在被删区间之内就失效，否则整体前移 cut。
-	if selE <= cut {
-		newSelS, newSelE = 0, 0
-	} else {
+	newSelS, newSelE := 0, 0
+	if selE > cut {
 		newSelS = selS - cut
 		newSelE = selE - cut
 		if newSelS < 0 {
@@ -225,7 +269,7 @@ func (lw *LogWindow) truncateIfNeeded(oldFirst, selS, selE int) (removedDisplayL
 	}
 	editScrollToLine(lw.edit, target)
 
-	return removedDisplayLines, newSelS, newSelE
+	return removedDisplayLines
 }
 
 // restoreViewport 把视口归位。
@@ -250,19 +294,28 @@ func (lw *LogWindow) restoreViewport(wasAtBottom bool, target int) {
 //
 // 立即裁剪与追加流程共用同一套截断逻辑：上限调小后，窗口里已经多出来的
 // 内容不会继续占着内存与屏幕。
+//
+// 与 AppendText 一样，整段逻辑（含 maxLines 的赋值）都在 UI 线程执行，
+// 调用方不阻塞——见 AppendText 的线程模型说明。
 func (lw *LogWindow) SetMaxLines(n int) {
+	lw.onUIThread(func() { lw.setMaxLinesOnUI(n) })
+}
+
+// setMaxLinesOnUI 是 SetMaxLines 的实际实现，**只在 UI 线程执行**。
+func (lw *LogWindow) setMaxLinesOnUI(n int) {
 	lw.maxLines = n
 	if lw.edit == nil || n <= 0 {
 		return
 	}
 
 	// 与 AppendText 一样，这里的每个状态读取都是发消息（editIsAtBottom 走
-	// GetScrollInfo，会发 SBM_GETSCROLLINFO），跨线程调用时是阻塞式远程消息。
+	// GetScrollInfo，会发 SBM_GETSCROLLINFO），只是现在都发生在 UI 线程内部，
+	// 不再是跨线程的阻塞式远程消息。
 	wasAtBottom := editIsAtBottom(lw.edit)
 	oldFirst := editFirstVisibleLine(lw.edit)
 	selS, selE := editGetSelection(lw.edit)
 
-	removed, _, _ := lw.truncateIfNeeded(oldFirst, selS, selE)
+	removed := lw.truncateIfNeeded(oldFirst, selS, selE)
 
 	target := oldFirst - removed
 	if target < 0 {
