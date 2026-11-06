@@ -1,0 +1,192 @@
+// tray/editwin.go
+//
+// EDIT 控件的 Win32 原语。日志窗口要实现"垂直滚动条 + 跟随底部"，
+// 必须直接向控件发消息控制视口，而不能指望控件自己保持位置：
+// 控件的自动滚动行为随窗口可见性变化，窗口一隐藏再显示，视口就漂了。
+//
+// 本文件只放"薄原语"，不含任何窗口/布局逻辑。
+package tray
+
+import (
+	"strings"
+	"syscall"
+	"unicode/utf16"
+	"unsafe"
+
+	"github.com/lxn/win"
+)
+
+// editor 是本包操作 EDIT 控件所需的最小能力集合。
+//
+// 生产的 *walk.TextEdit 天然满足：walk.WindowBase 同时提供 Handle() 与 SendMessage()，
+// 因此 Task 5 可以把 *walk.TextEdit 直接赋给 LogWindow.edit。
+type editor interface {
+	Handle() win.HWND
+	SendMessage(msg uint32, wParam, lParam uintptr) uintptr
+}
+
+// rawEdit 是裸 Win32 EDIT 控件的薄包装，只用于本包内单测：
+// 走真实控件才能验证 Win32 的真实行为（比如没有 WS_VSCROLL 时
+// GetScrollInfo 会失败），而 walk 的窗口只能在消息循环启动后构造。
+type rawEdit win.HWND
+
+// Handle 返回控件句柄。
+func (e rawEdit) Handle() win.HWND { return win.HWND(e) }
+
+// SendMessage 把消息转发给真实控件。
+func (e rawEdit) SendMessage(msg uint32, wParam, lParam uintptr) uintptr {
+	return win.SendMessage(win.HWND(e), msg, wParam, lParam)
+}
+
+// editTextLength 返回控件内文本的 UTF-16 码元数。
+//
+// 注意用 WM_GETTEXTLENGTH 而不是 EM_GETTEXTLENGTH：lxn/win 里没有后者，
+// 且 EM_GETTEXTLENGTH 在多行控件上返回的是"最大行长度"而非文本总长。
+func editTextLength(e editor) int {
+	return int(e.SendMessage(win.WM_GETTEXTLENGTH, 0, 0))
+}
+
+// editGetText 取控件内的全部文本。
+//
+// 先用 WM_GETTEXTLENGTH 问长度再分配缓冲，不多不少。
+func editGetText(e editor) string {
+	return syscall.UTF16ToString(editGetTextUnits(e))
+}
+
+// editGetTextUnits 取控件内的全部文本，返回 UTF-16 码元切片。
+//
+// 单独拆出来是因为字符下标（EM_LINEINDEX 给的）是以 UTF-16 码元计的，
+// 按码元切片才不会在有非 BMP 字符时错位。
+func editGetTextUnits(e editor) []uint16 {
+	n := editTextLength(e)
+	buf := make([]uint16, n+1)
+	copied := int(e.SendMessage(win.WM_GETTEXT, uintptr(len(buf)), uintptr(unsafe.Pointer(&buf[0]))))
+	if copied < len(buf) {
+		buf[copied] = 0
+	}
+	return buf[:copied]
+}
+
+// editReplaceSel 用 s 替换当前选区（没有选区时等价于在光标处插入）。
+//
+// wParam 传 1（"替换选区"）：这样插入后光标会落在新文本末尾，
+// 连续调用即是"往末尾追加"。
+func editReplaceSel(e editor, s string) {
+	buf, err := syscall.UTF16FromString(s)
+	if err != nil {
+		// 含 NUL 的字符串无法原样交给控件，截断到第一个 NUL 之前。
+		buf = nil
+		for _, u := range utf16.Encode([]rune(s)) {
+			if u == 0 {
+				break
+			}
+			buf = append(buf, u)
+		}
+	}
+	if len(buf) == 0 {
+		return
+	}
+	e.SendMessage(win.EM_REPLACESEL, 1, uintptr(unsafe.Pointer(&buf[0])))
+}
+
+// editSetSelection 把选区设为 [start, end)。
+func editSetSelection(e editor, start, end int) {
+	e.SendMessage(win.EM_SETSEL, uintptr(int32(start)), uintptr(int32(end)))
+}
+
+// editGetSelection 返回选区的起止位置。
+//
+// 先把选区移到"全部"，再取 EM_GETSEL：这样拿到的是一个确定的、与控件当前
+// 焦点位置无关的选区。
+//
+// 注意实现与 brief 写的 EM_SETSEL(-1,-1) 不同，原因是实测：EM_SETSEL(-1,-1)
+// 并不会选中全部，而是把选区**折叠到当前光标处**（实测文本 "hello world"、
+// 先 EM_SETSEL(0,5) 再 EM_SETSEL(-1,-1)，EM_GETSEL 返回 (5,5) 而非 (0,11)）。
+// 真正"选中全部"的是 EM_SETSEL(0,-1)（同样条件下返回 (0,11)），
+// 因此这里用 EM_SETSEL(0,-1) 达成 brief 声明的语义。
+func editGetSelection(e editor) (int, int) {
+	negOne := int32(-1)
+	e.SendMessage(win.EM_SETSEL, 0, uintptr(negOne))
+	var start, end uint32
+	e.SendMessage(win.EM_GETSEL, uintptr(unsafe.Pointer(&start)), uintptr(unsafe.Pointer(&end)))
+	return int(start), int(end)
+}
+
+// editFirstVisibleLine 返回当前视口顶部的显示行号。
+func editFirstVisibleLine(e editor) int {
+	return int(e.SendMessage(win.EM_GETFIRSTVISIBLELINE, 0, 0))
+}
+
+// editLineCount 返回控件的显示行数。
+//
+// EM_GETLINECOUNT 数的是**显示行**：软换行会把一行拆成多行计入。
+func editLineCount(e editor) int {
+	return int(e.SendMessage(win.EM_GETLINECOUNT, 0, 0))
+}
+
+// editIsAtBottom 判断视口是否已经贴在底部。
+//
+// 判定式 NPos >= NMax-NPage+1。实测（200 行、每页 43 行）：
+// 贴底时 NMax=200、NPage=43、NPos=158，正好等于 NMax-NPage+1；
+// 往上滚 3 行后 NPos=155，判定为 false。
+//
+// GetScrollInfo 失败时（控件没有 WS_VSCROLL）返回 true：
+// 此时控件根本没有滚动条，无从谈起"离底部多远"，把"无法判定"当作"在底部"，
+// 行为退化成"总是跟随"，正是加滚动条之前的安全默认。
+func editIsAtBottom(e editor) bool {
+	var si win.SCROLLINFO
+	si.CbSize = uint32(unsafe.Sizeof(si))
+	si.FMask = win.SIF_ALL
+	if !win.GetScrollInfo(e.Handle(), win.SB_VERT, &si) {
+		return true
+	}
+	return si.NPos >= si.NMax-int32(si.NPage)+1
+}
+
+// editScrollLines 相对滚动 delta 行（正数向下，负数向上）。
+//
+// 关键点：EM_LINESCROLL 的**行数放在 lParam**，wParam 是要滚动的字符数。
+// 把行数误传到 wParam 会完全不滚动，而且不报任何错。
+func editScrollLines(e editor, delta int) {
+	e.SendMessage(win.EM_LINESCROLL, 0, uintptr(int32(delta)))
+}
+
+// editScrollToBottom 把视口滚到底部。
+//
+// 用一个足够大的相对行数，控件会自行钳位到底。
+func editScrollToBottom(e editor) {
+	editScrollLines(e, 1<<20)
+}
+
+// editScrollToLine 把视口顶部的显示行滚动到 target。
+//
+// 用相对滚动实现：先算出目标行与当前可见行之差，再滚这个差值。
+func editScrollToLine(e editor, target int) {
+	editScrollLines(e, target-editFirstVisibleLine(e))
+}
+
+// editGetLineText 返回第 line 个显示行的文本（不含行尾的换行符）。
+//
+// 实现用 EM_LINEINDEX + WM_GETTEXT，而不是 EM_GETLINE：实测 EM_GETLINE
+// 在**多行** EDIT 上一律返回 0（它只对单行控件有效），日志窗口用的正是多行控件。
+// EM_LINEINDEX 给出该显示行在全文中的起始字符位置，用相邻两行的位置切出这一行。
+func editGetLineText(e editor, line int) string {
+	// EM_LINEINDEX 对无效行号返回 -1（返回值为 32 位有符号数，
+	// 直接转 int 会得到 0xFFFFFFFF，必须先按 int32 截断）。
+	start := int(int32(e.SendMessage(win.EM_LINEINDEX, uintptr(line), 0)))
+	if start < 0 {
+		return ""
+	}
+	end := editTextLength(e)
+	if next := int(int32(e.SendMessage(win.EM_LINEINDEX, uintptr(line+1), 0))); next > start {
+		end = next
+	}
+	units := editGetTextUnits(e)
+	if start > len(units) {
+		return ""
+	}
+	if end > len(units) {
+		end = len(units)
+	}
+	return strings.TrimRight(syscall.UTF16ToString(units[start:end]), "\r\n")
+}
