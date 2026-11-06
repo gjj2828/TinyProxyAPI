@@ -1,0 +1,247 @@
+// logfile/logfile.go
+//
+// 本包只管日志文件，完全不认识 GUI：托盘程序的日志窗口由 tray 包负责，
+// 本包仅提供文件侧的换行规范化、启动标记、按体积轮转的写入器与默认路径解析。
+//
+// 换行规范化的唯一实现放在这里（ToCRLF），tray 与 main 都调用它，
+// 避免各处各写一份导致行数统计不一致。
+//
+// 轮转按「文件体积」而非「启动次数」进行：写入时若「当前大小 + 本次写入长度」
+// 超过上限，就把当前文件改名成备份并另起新文件，保留固定份数的备份。
+package logfile
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+)
+
+// ToCRLF 把字符串里的换行统一成 CRLF。
+//
+// 顺序固定为三步：先把 CRLF 还原成 LF，再把裸 CR 换成 LF，最后把 LF 换成 CRLF。
+// 若直接对 LF 做替换，"\r\n" 会变成 "\r\r\n"，多出来的 CR 会被控件吃掉，
+// 导致窗口里的行数比实际少一行。
+func ToCRLF(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
+	s = strings.ReplaceAll(s, "\n", "\r\n")
+	return s
+}
+
+// StartupMarker 返回启动标记行，用于在日志文件开头区分不同次运行。
+func StartupMarker(now time.Time) string {
+	return "===== TinyProxyAPI started " + now.Format("2006-01-02 15:04:05") + " =====\r\n"
+}
+
+// DefaultDir 返回日志目录 ~/.tinyproxyapi/logs。
+//
+// 降级顺序与 state.DefaultPath 一致：家目录 → 可执行文件所在目录 → 系统临时目录。
+// 任何一步都返回绝对路径；三步全失败时返回错误。
+func DefaultDir() (string, error) {
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		return filepath.Join(home, ".tinyproxyapi", "logs"), nil
+	}
+
+	// 降级：可执行文件所在目录
+	if exe, err := os.Executable(); err == nil && exe != "" {
+		dir := filepath.Dir(exe)
+		if abs, absErr := filepath.Abs(dir); absErr == nil {
+			dir = abs
+		}
+		return filepath.Join(dir, "logs"), nil
+	}
+
+	// 最终兜底：系统临时目录
+	if tmp := os.TempDir(); tmp != "" {
+		return filepath.Join(tmp, ".tinyproxyapi", "logs"), nil
+	}
+
+	return "", fmt.Errorf("logfile: 无法确定日志目录（家目录、可执行文件目录、临时目录均不可用）")
+}
+
+// DefaultPath 返回日志文件的默认全路径 <DefaultDir()>/tinyproxyapi.log。
+func DefaultPath() (string, error) {
+	dir, err := DefaultDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "tinyproxyapi.log"), nil
+}
+
+// Writer 是按体积轮转的日志文件写入器。
+//
+// 备份命名为 path.1、path.2……，当前文件就是 path 本身。keep 是「含当前文件的
+// 总份数」：keep = 3 表示当前文件加上 .1、.2 共三份，磁盘占用上界 keep×maxBytes。
+type Writer struct {
+	mu       sync.Mutex
+	path     string
+	file     *os.File
+	size     int64
+	maxBytes int64
+	keep     int
+	closed   bool
+}
+
+// New 打开（或创建）日志文件并返回写入器。
+//
+// maxBytes <= 0 表示不按体积轮转，文件只增不减，仅供排障使用。
+// keep < 1 归一为 1（连当前文件都保不住意味着写完即丢，等价于关闭日志文件）。
+// 目录不存在会自动创建；打不开文件则返回错误，由调用方决定如何降级。
+func New(path string, maxBytes int64, keep int) (*Writer, error) {
+	if keep < 1 {
+		keep = 1
+	}
+
+	if dir := filepath.Dir(path); dir != "" {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			return nil, fmt.Errorf("logfile: 创建日志目录 %s 失败: %w", dir, err)
+		}
+	}
+
+	file, err := openLog(path)
+	if err != nil {
+		return nil, err
+	}
+
+	// 续写时不能把已有内容算丢：以文件当前大小作为起始大小。
+	size := int64(0)
+	if st, statErr := file.Stat(); statErr == nil {
+		size = st.Size()
+	}
+
+	return &Writer{
+		path:     path,
+		file:     file,
+		size:     size,
+		maxBytes: maxBytes,
+		keep:     keep,
+	}, nil
+}
+
+// openLog 以「追加」方式打开日志文件。
+func openLog(path string) (*os.File, error) {
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
+	if err != nil {
+		return nil, fmt.Errorf("logfile: 打开日志文件 %s 失败: %w", path, err)
+	}
+	return file, nil
+}
+
+// Write 写入日志内容。
+//
+// 写入前先判断是否需要轮转：maxBytes > 0 且「当前大小 + 本次写入长度」超过上限时，
+// 先轮转再写。写入失败返回错误，绝不 panic、也不吞掉错误。
+func (w *Writer) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if w.closed {
+		return 0, fmt.Errorf("logfile: 写入器已关闭")
+	}
+	if w.file == nil {
+		return 0, fmt.Errorf("logfile: 日志文件未打开")
+	}
+
+	if w.maxBytes > 0 && w.size+int64(len(p)) > w.maxBytes {
+		if err := w.rotate(); err != nil {
+			return 0, err
+		}
+	}
+
+	n, err := w.file.Write(p)
+	w.size += int64(n)
+	if err != nil {
+		return n, fmt.Errorf("logfile: 写入 %s 失败: %w", w.path, err)
+	}
+	return n, nil
+}
+
+// rotate 轮转日志文件：关闭当前文件 → 后移备份 → 当前文件改名成 .1 → 重新打开新文件。
+//
+// 重开新文件用追加而非截断：万一改名失败，当前文件的内容不能丢。
+func (w *Writer) rotate() error {
+	if w.file != nil {
+		if err := w.file.Close(); err != nil {
+			return fmt.Errorf("logfile: 关闭日志文件 %s 失败: %w", w.path, err)
+		}
+		w.file = nil
+	}
+
+	if w.keep <= 1 {
+		// 只保留当前文件：把旧内容删掉，等价于清空重写。
+		if err := os.Remove(w.path); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("logfile: 删除日志文件 %s 失败: %w", w.path, err)
+		}
+	} else {
+		// 先删掉最老的备份槽位，再把其余备份整体后移一位。
+		for i := w.keep - 1; i >= 2; i-- {
+			if err := os.Remove(backupPath(w.path, i)); err != nil && !os.IsNotExist(err) {
+				return fmt.Errorf("logfile: 删除备份 %s 失败: %w", backupPath(w.path, i), err)
+			}
+		}
+		for i := w.keep - 2; i >= 1; i-- {
+			from, to := backupPath(w.path, i), backupPath(w.path, i+1)
+			if err := os.Rename(from, to); err != nil && !os.IsNotExist(err) {
+				return fmt.Errorf("logfile: 备份改名 %s → %s 失败: %w", from, to, err)
+			}
+		}
+		if err := os.Rename(w.path, backupPath(w.path, 1)); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("logfile: 日志文件改名 %s 失败: %w", w.path, err)
+		}
+	}
+
+	file, err := openLog(w.path)
+	if err != nil {
+		return err
+	}
+	w.file = file
+	w.size = 0
+	return nil
+}
+
+// backupPath 返回第 i 份备份的路径（path.1、path.2……）。
+func backupPath(path string, i int) string {
+	return fmt.Sprintf("%s.%d", path, i)
+}
+
+// Close 关闭日志文件。重复调用返回 nil（幂等）。
+func (w *Writer) Close() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if w.closed {
+		return nil
+	}
+	w.closed = true
+
+	if w.file == nil {
+		return nil
+	}
+	err := w.file.Close()
+	w.file = nil
+	if err != nil {
+		return fmt.Errorf("logfile: 关闭日志文件 %s 失败: %w", w.path, err)
+	}
+	return nil
+}
+
+// SetLimits 热重载轮转参数，只更新上限与保留份数，不立即删备份、不立即轮转；
+// 新参数在下一次轮转时生效。keep < 1 归一为 1。
+func (w *Writer) SetLimits(maxBytes int64, keep int) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if keep < 1 {
+		keep = 1
+	}
+	w.maxBytes = maxBytes
+	w.keep = keep
+}
+
+// Path 返回日志文件的完整路径。
+func (w *Writer) Path() string {
+	return w.path
+}
