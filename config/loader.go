@@ -8,11 +8,25 @@ import (
 	"github.com/pelletier/go-toml/v2"
 )
 
+// [log] 段的默认值。
+const (
+	// DefaultMaxLines 是托盘日志窗口默认保留的最大行数，0 表示不限制。
+	DefaultMaxLines = 1000
+	// DefaultLogToFile 是是否默认写入日志文件。
+	DefaultLogToFile = true
+	// DefaultMaxFileMB 是单个日志文件的默认体积上限（MB），0 表示不按体积轮转。
+	DefaultMaxFileMB = 1
+	// DefaultKeepFiles 是默认保留的历史日志文件个数。
+	DefaultKeepFiles = 3
+)
+
 type Config struct {
 	Server      ServerConfig
 	Default     DefaultConfig
 	AllowedKeys []string `toml:"allowed_keys"`
 	Platforms   map[string]Platform
+	// Log 是 [log] 段的解析结果，整段缺省时为默认值。
+	Log LogConfig
 	// Models 是协议无关的默认映射：model -> platform。
 	Models map[string]string
 	// ModelsByProtocol 是按协议覆盖的映射：protocol -> model -> platform。
@@ -26,6 +40,18 @@ type ServerConfig struct {
 
 type DefaultConfig struct {
 	Platform string
+}
+
+// LogConfig 是 [log] 段的配置。
+type LogConfig struct {
+	// MaxLines 是托盘日志窗口保留的最大行数，0 表示不限制。
+	MaxLines int
+	// LogToFile 表示是否把日志同时写入日志文件。
+	LogToFile bool
+	// MaxFileMB 是单个日志文件的体积上限（MB），0 表示不按体积轮转。
+	MaxFileMB int
+	// KeepFiles 是保留的历史日志文件个数。
+	KeepFiles int
 }
 
 type Platform struct {
@@ -48,6 +74,16 @@ type rawConfig struct {
 	AllowedKeys []string `toml:"allowed_keys"`
 	Platforms   map[string]Platform
 	Models      map[string]any
+	// Log 是 [log] 段，整段缺省时为 nil。
+	Log *rawLogConfig `toml:"log"`
+}
+
+// rawLogConfig 用指针字段接收 [log] 段，才能区分「配置里没写」与「显式写了 0」。
+type rawLogConfig struct {
+	MaxLines  *int  `toml:"max_lines"`
+	LogToFile *bool `toml:"log_to_file"`
+	MaxFileMB *int  `toml:"max_file_mb"`
+	KeepFiles *int  `toml:"keep_files"`
 }
 
 func LoadConfig(path string) (*Config, error) {
@@ -69,6 +105,43 @@ func LoadConfig(path string) (*Config, error) {
 		Models:           make(map[string]string),
 		ModelsByProtocol: make(map[string]map[string]string),
 	}
+
+	// [log] 段整体缺省不算错误，走默认值；显式写的值覆盖默认值。
+	log := LogConfig{
+		MaxLines:  DefaultMaxLines,
+		LogToFile: DefaultLogToFile,
+		MaxFileMB: DefaultMaxFileMB,
+		KeepFiles: DefaultKeepFiles,
+	}
+	if raw.Log != nil {
+		if raw.Log.MaxLines != nil {
+			log.MaxLines = *raw.Log.MaxLines
+		}
+		if raw.Log.LogToFile != nil {
+			log.LogToFile = *raw.Log.LogToFile
+		}
+		if raw.Log.MaxFileMB != nil {
+			log.MaxFileMB = *raw.Log.MaxFileMB
+		}
+		if raw.Log.KeepFiles != nil {
+			log.KeepFiles = *raw.Log.KeepFiles
+		}
+	}
+	// 负数是配置错误：静默按 0 处理会让「不限制」变成用户没写过的语义。
+	if log.MaxLines < 0 {
+		return nil, fmt.Errorf("config: [log].max_lines must not be negative, got %d", log.MaxLines)
+	}
+	if log.MaxFileMB < 0 {
+		return nil, fmt.Errorf("config: [log].max_file_mb must not be negative, got %d", log.MaxFileMB)
+	}
+	if log.KeepFiles < 0 {
+		return nil, fmt.Errorf("config: [log].keep_files must not be negative, got %d", log.KeepFiles)
+	}
+	// keep_files 至少保留 1 个，否则轮转会删光历史文件。
+	if log.KeepFiles < 1 {
+		log.KeepFiles = 1
+	}
+	cfg.Log = log
 
 	// rpm 为负数是配置错误：静默按 0（不限流）处理会让限流形同虚设。
 	for id, p := range cfg.Platforms {
