@@ -2,29 +2,38 @@
 package tray
 
 import (
-	"strings"
 	"unsafe"
 
+	"github.com/gjj2828/TinyProxyAPI/logfile"
 	"github.com/lxn/walk"
 	"github.com/lxn/win"
 )
 
 // toCRLF 把文本里的换行统一成 CRLF。
 //
-// 步骤固定为 CRLF → LF → CRLF：先把已有的 CRLF 与 lone CR 都归一成 LF，
-// 再统一换成 CRLF。直接对 LF 做替换会把 "\r\n" 变成 "\r\r\n"，
-// 多出来的那个 CR 会被控件吃掉，导致行数少一行。
+// 委托 logfile.ToCRLF：换行规范化必须只有一份实现，否则日志文件与日志窗口
+// 的行数统计会不一致（窗口按行数限长，文件按体积轮转，两边对"一行"的看法
+// 必须一样）。
 func toCRLF(s string) string {
-	s = strings.ReplaceAll(s, "\r\n", "\n")
-	s = strings.ReplaceAll(s, "\r", "\n")
-	return strings.ReplaceAll(s, "\n", "\r\n")
+	return logfile.ToCRLF(s)
 }
 
 type LogWindow struct {
 	*walk.MainWindow
-	textEdit *walk.TextEdit
-	// appendSink 覆盖"写入控件"这一步，仅用于单测；nil 时走 textEdit.AppendText。
-	appendSink func(string)
+	// edit 是承载日志的 EDIT 控件。生产环境是 *walk.TextEdit，
+	// 单测里是裸 Win32 EDIT 控件（见 editwin.go 的 rawEdit）。
+	//
+	// 之所以把"写入控件"这层抽象成 editor：日志窗口要真正解决"滚动条 +
+	// 跟随底部 + 截断"三个问题，它们都要直接向控件发消息（EM_SETSEL、
+	// EM_LINESCROLL、EM_GETLINECOUNT……），无法在 walk 的 API 层面表达。
+	edit editor
+	// maxLines 是窗口保留的最大行数，0（缺省）表示不限制。
+	// 由 main 通过 SetMaxLines 设置。
+	maxLines int
+	// led 是内容的账本：逐条记录计量结果，截断时据此决定丢多少、丢多长。
+	led ledger
+	// visibleFn 覆盖"窗口是否可见"的判定，仅用于单测；nil 时走真实判定。
+	visibleFn func() bool
 	// onHidden 在窗口"自我隐藏"时回调。关闭按钮的隐藏发生在本包内部的
 	// Closing 处理里，main.go 无从察觉；不回调的话托盘菜单的"显示日志"
 	// 勾选框会停留在已勾选状态。
@@ -67,15 +76,23 @@ func ShowLogWindow() (*LogWindow, error) {
 			win.SWP_NOZORDER|win.SWP_NOSIZE)
 	}
 
-	te, err := walk.NewTextEdit(ml)
+	// 显式加上垂直滚动条：多行 EDIT 默认没有滚动条，日志超出窗口后
+	// 用户既看不到新内容，也没法回看旧内容。NewTextEditWithStyle 是
+	// **追加**样式（WS_TABSTOP|WS_VISIBLE|ES_MULTILINE|ES_WANTRETURN|style），
+	// 不会把 ES_MULTILINE 顶掉。
+	te, err := walk.NewTextEditWithStyle(ml, win.WS_VSCROLL)
 	if err != nil {
 		return nil, err
 	}
 	te.SetReadOnly(true)
+	// 解除默认的 30000 字符上限（内部即 EM_SETLIMITTEXT）。不解除的话，
+	// 控件在约 577 条日志之后会**静默丢弃**新写入的内容——用户看到的日志
+	// 会停在几百条之前，且没有任何报错。
+	te.SetMaxLength(4294967295)
 
 	lw := &LogWindow{
 		MainWindow: ml,
-		textEdit:   te,
+		edit:       te,
 	}
 
 	ml.Closing().Attach(func(cancel *bool, reason walk.CloseReason) {
@@ -103,20 +120,160 @@ func ShowLogWindow() (*LogWindow, error) {
 // 当成**一行**渲染，只在窗口宽度不够时才被迫折行——屏幕上就变成
 // "时间戳粘在上一行末尾"。规范化后每条日志各占一行。
 //
-// 写入动作经由 appendTo 注入，默认指向 textEdit.AppendText。
-// 抽出这一层是为了让单测能在不启动 walk 消息循环的前提下覆盖本方法
-// （walk 的窗口只能在消息循环启动后构造，见 logwindow_test.go 的说明）。
+// 追加要走固定的七步（顺序不能调换）：
+//
+//  1. 换行规范化；
+//  2. 记录变更前的状态：是否贴底、视口首行、用户选区；
+//  3. 写入控件末尾，并恢复用户原有选区；
+//  4. 账本记一条；
+//  5. 超限时按前缀截断（同时修正选区，算出视口该落在哪）；
+//  6. 视口归位：窗口不可见或原本贴底 → 滚到底部；否则停在用户正在看的位置；
+//  7. 结束。
+//
+// 第 2、6 步是"跟随底部"的关键：控件自己的自动滚动行为随窗口可见性变化，
+// 不可依赖（窗口一隐藏再显示，视口就漂了），所以视口位置由本方法显式接管。
 func (lw *LogWindow) AppendText(text string) {
-	lw.appendTo(toCRLF(text))
-}
-
-// appendTo 把已规范化的文本写入控件。
-func (lw *LogWindow) appendTo(text string) {
-	if lw.appendSink != nil {
-		lw.appendSink(text)
+	if lw.edit == nil {
 		return
 	}
-	lw.textEdit.AppendText(text)
+
+	// 1. 换行规范化。写入控件的文本与入账的文本必须是同一个字符串。
+	text = toCRLF(text)
+
+	// 2. 记录变更前状态。
+	wasAtBottom := editIsAtBottom(lw.edit)
+	oldFirst := editFirstVisibleLine(lw.edit)
+	selS, selE := editGetSelection(lw.edit)
+
+	// 3. 写入控件末尾，再把选区恢复到用户原来的位置。
+	length := editTextLength(lw.edit)
+	editSetSelection(lw.edit, length, length)
+	editReplaceSel(lw.edit, text)
+	editSetSelection(lw.edit, selS, selE)
+
+	// 4. 账本记一条（入账文本与写入控件的文本相同，且以换行结尾）。
+	lw.led.append(text)
+
+	// 5. 超限时截断。截断会再次调整选区，并给出视口的落点。
+	removed, _, _ := lw.truncateIfNeeded(oldFirst, selS, selE)
+
+	// 6. 视口归位。
+	target := oldFirst - removed
+	if target < 0 {
+		target = 0
+	}
+	lw.restoreViewport(wasAtBottom, target)
+}
+
+// truncateIfNeeded 按当前上限裁剪内容前缀，并修正选区与视口。
+//
+// 裁剪方式：把要丢掉的**前缀**一次性删掉（EM_SETSEL(0, cut) + EM_REPLACESEL("")），
+// 只需两条消息，与被删的行数无关。
+//
+// 返回值：
+//   - removedDisplayLines：被删掉的**显示行**数。用控件自己的显示行计数差
+//     （裁剪前后的 EM_GETLINECOUNT 之差）得出，不自己推算软换行；
+//   - newSelS / newSelE：修正后的选区。
+//
+// oldFirst 是变更前的视口首行（显示行号）：前缀被裁掉后，视口要跟着上移
+// 同样的行数，用户正在看的那段内容才不会被顶走。
+func (lw *LogWindow) truncateIfNeeded(oldFirst, selS, selE int) (removedDisplayLines int, newSelS, newSelE int) {
+	newSelS, newSelE = selS, selE
+	if lw.maxLines <= 0 {
+		// 0 表示不限制。
+		return 0, newSelS, newSelE
+	}
+
+	cut, _, ok := lw.led.trim(lw.maxLines)
+	if !ok {
+		return 0, newSelS, newSelE
+	}
+
+	before := editLineCount(lw.edit)
+	editSetSelection(lw.edit, 0, cut)
+	editReplaceSel(lw.edit, "")
+	after := editLineCount(lw.edit)
+	removedDisplayLines = before - after
+	if removedDisplayLines < 0 {
+		removedDisplayLines = 0
+	}
+
+	// 选区：整体落在被删区间之内就失效，否则整体前移 cut。
+	if selE <= cut {
+		newSelS, newSelE = 0, 0
+	} else {
+		newSelS = selS - cut
+		newSelE = selE - cut
+		if newSelS < 0 {
+			newSelS = 0
+		}
+	}
+	editSetSelection(lw.edit, newSelS, newSelE)
+
+	// 视口跟着被删掉的内容一起上移。
+	target := oldFirst - removedDisplayLines
+	if target < 0 {
+		target = 0
+	}
+	editScrollToLine(lw.edit, target)
+
+	return removedDisplayLines, newSelS, newSelE
+}
+
+// restoreViewport 把视口归位。
+//
+// 规则：
+//   - 窗口不可见（隐藏或最小化）：滚到底部。视口位置此时没有保留价值——
+//     用户看不到内容，下次打开直接看到最新日志即可；
+//   - 变更前贴底：滚到底部（跟随）；用户没主动上滚过，就该一直跟着最新日志；
+//   - 否则：停在 target（用户正在看的位置；未截断时 target 就是原来的视口首行）。
+func (lw *LogWindow) restoreViewport(wasAtBottom bool, target int) {
+	if !lw.windowVisible() || wasAtBottom {
+		editScrollToBottom(lw.edit)
+		return
+	}
+	editScrollToLine(lw.edit, target)
+}
+
+// SetMaxLines 设置日志窗口保留的最大行数，并**立即**按新上限裁剪。
+//
+// n <= 0 表示不限制。缺省值 0 与"显式设置上限"语义不同：0 是"不限制"，
+// 而不是"保留 0 行"——窗口刚建好时内容为空，上限没有意义。
+//
+// 立即裁剪与追加流程共用同一套截断逻辑：上限调小后，窗口里已经多出来的
+// 内容不会继续占着内存与屏幕。
+func (lw *LogWindow) SetMaxLines(n int) {
+	lw.maxLines = n
+	if lw.edit == nil || n <= 0 {
+		return
+	}
+
+	wasAtBottom := editIsAtBottom(lw.edit)
+	oldFirst := editFirstVisibleLine(lw.edit)
+	selS, selE := editGetSelection(lw.edit)
+
+	removed, _, _ := lw.truncateIfNeeded(oldFirst, selS, selE)
+
+	target := oldFirst - removed
+	if target < 0 {
+		target = 0
+	}
+	lw.restoreViewport(wasAtBottom, target)
+}
+
+// windowVisible 判断日志窗口当前是否"可见"。
+//
+// visibleFn 非 nil 时用它（单测缝）；否则：没有真实窗口（MainWindow 为 nil，
+// 单测里就是这种情况）按可见处理；有真实窗口则用 IsVisible——它已经把
+// "最小化"也算作不可见。
+func (lw *LogWindow) windowVisible() bool {
+	if lw.visibleFn != nil {
+		return lw.visibleFn()
+	}
+	if lw.MainWindow == nil {
+		return true
+	}
+	return lw.IsVisible()
 }
 
 // IsVisible 报告窗口是否处于"正常可见"状态。

@@ -31,23 +31,28 @@ func TestToCRLF(t *testing.T) {
 // TestAppendTextNormalizesNewlines 锁定 AppendText 的生产路径：
 // 写进控件的必须是 CRLF，不能是 lone LF。
 //
-// 这条测试直接断言 AppendText 交给控件的字符串——若把 toCRLF 从 AppendText
-// 里去掉，它会失败。（早期版本的测试只测 toCRLF 本身，回退修复后依然通过，
+// 这条测试直接断言控件里的实际内容——若把 toCRLF 从 AppendText 里去掉，
+// 它会失败。（早期版本的测试只测 toCRLF 本身，回退修复后依然通过，
 // 等于没覆盖到生产路径。）
+//
+// 控件用裸 Win32 EDIT 替身（newTestEdit），而不是 walk.TextEdit：
+// walk 的窗口只能在消息循环启动后构造，单测进程里拿不到可用的日志窗口。
+// 标准 EDIT 与 walk.TextEdit 是同一个窗口类（"EDIT"）与同一组样式，行为一致。
 func TestAppendTextNormalizesNewlines(t *testing.T) {
-	lw := &LogWindow{}
-	var got string
-	lw.appendSink = func(s string) { got = s }
+	lw := &LogWindow{edit: newTestEdit(t, true)}
 
 	// Go log 包每条记录的行尾是 lone LF
 	lw.AppendText("2026/11/04 16:45:57 server listening on :3178\n")
-	if want := "2026/11/04 16:45:57 server listening on :3178\r\n"; got != want {
-		t.Errorf("AppendText wrote %q, want %q", got, want)
+	if want := "2026/11/04 16:45:57 server listening on :3178\r\n"; editGetText(lw.edit) != want {
+		t.Errorf("AppendText wrote %q, want %q", editGetText(lw.edit), want)
 	}
 
-	// 已经带 CRLF 的文本不应被二次处理成 "\r\r\n"
+	// 已经带 CRLF 的文本不应被二次处理成 "\r\r\n"：
+	// 控件里应是两条日志首尾相接，各占一行。
 	lw.AppendText("2026/11/04 16:47:20 reloading config...\r\n")
-	if want := "2026/11/04 16:47:20 reloading config...\r\n"; got != want {
+	want := "2026/11/04 16:45:57 server listening on :3178\r\n" +
+		"2026/11/04 16:47:20 reloading config...\r\n"
+	if got := editGetText(lw.edit); got != want {
 		t.Errorf("AppendText wrote %q, want %q", got, want)
 	}
 }
