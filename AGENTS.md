@@ -42,6 +42,49 @@ Low 标签的则被拒——**文件标签是唯一变量，与进程 IL 无关*
 改动 `build.ps1` 或 `build.cmd` 的调用方式时，**两个 README 都要同步更新**，
 否则会给出用户跑不通的命令。中文改完记得改英文版。
 
+## Worktree 与并行验收
+
+开发新特性与跑验收实例的规则，目的是**绝不影响日常在用的那个进程**。
+
+- **新特性一律先进 worktree**，位置 `<repo>/.worktrees/<特性名>`（`.gitignore` 已忽略整个目录）。
+  构建与验收都在 worktree 的产物上做，不碰主工作区。
+- **端口固定分配**：`:3178` 永远归日常在用的主实例，worktree 验收从 `:3179` 起按需递增。
+  启动前 `netstat -ano | findstr :<端口>` 确认没被占。抢已占用端口是被禁止的——端口冲突时
+  程序**不报错也不退出**（只在日志里写一行 `server error`），托盘图标照常出现，
+  看起来在跑其实没监听，极容易误判成别的问题。
+- **验收配置从主工作区拷真配置**：worktree 首次启动自动生成的是 `config.toml.example`
+  模板（里面只有三对假 key 的平台），没法验收。启动前把主工作区的 `config.toml`
+  拷到 worktree 根目录，**只改 `[server]` 的 `addr`**，其余一律不动。
+  **改端口不要用 `Get-Content` / `Set-Content` 管道**：默认编码不是 UTF-8，会把中文
+  注释写成无效 UTF-8，程序启动即弹「配置加载失败」（`toml: invalid UTF-8 character
+  in comment`，模态对话框卡住整个启动，且不写任何日志）。用显式 UTF-8 读写：
+
+  ```powershell
+  $t = [IO.File]::ReadAllText($src, [Text.Encoding]::UTF8).Replace('addr = ":3178"', 'addr = ":3179"')
+  [IO.File]::WriteAllText($dst, $t, (New-Object Text.UTF8Encoding($false)))
+  ```
+- **state 与日志用 `TINYPROXYAPI_HOME` 隔离**：两个实例默认共享
+  `~/.tinyproxyapi/state.json` 和 `~/.tinyproxyapi/logs/tinyproxyapi.log`，会互相覆盖
+  窗口位置、日志 1MB 轮转时 rename 互相踩（报 `备份文件被占用`）。设置该环境变量即可
+  把两者整体搬到指定目录（结构不变，目录不存在时程序自动创建）：
+
+  ```powershell
+  $env:TINYPROXYAPI_HOME = "$env:TEMP\tinyproxyapi\<特性名>"
+  Start-Process .\TinyProxyAPI.exe
+  ```
+
+  放 `%TEMP%` 是因为**放在 worktree 里会污染 `git status`**：`.worktrees/` 忽略规则是
+  相对主仓库匹配的，管不到 worktree 内部的相对路径（`home/` 会以 `?? home/` 出现）。
+  确实想放进 worktree 的话，先 `printf 'home/\n' >> "$(git rev-parse --git-common-dir)/info/exclude"`。
+
+  config 不用管：它按 exe 目录解析，worktree 里天然是独立的。
+- **不得中断已在跑的实例**：不停旧进程、不改主工作区正在用的 `config.toml`。
+  验收 = 多跑一个隔离实例，不是换一个跑。
+- **构建入口不变**：worktree 里同样走 `build.cmd`（`icacls` 那步要在普通 PowerShell 里跑，
+  理由见上一节）。
+
+各路径的分工与降级链写在 `state.DefaultPath` 与 `logfile.DefaultDir` 的注释里。
+
 ## 端点相关
 
 新增协议端点时注意：`allowed_keys` 必须是**顶层 key**，放在任何 `[table]` 之前。
