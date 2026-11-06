@@ -16,6 +16,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"unicode/utf16"
 	"unsafe"
 
 	"github.com/lxn/win"
@@ -137,6 +138,92 @@ func TestEditSetLimitTextAllowsMoreThanDefaultLimit(t *testing.T) {
 	// 关键断言：默认 30000 上限下，写超限的新内容会被静默丢弃，控件里留下的是旧内容。
 	if !strings.Contains(editGetText(e), "line 0999") {
 		t.Error("最新的第 1000 条应仍在控件里（默认 30000 字符上限会把它静默丢弃）")
+	}
+}
+
+// TestEditReplaceSelWithNUL 覆盖"字符串含 NUL"这条分支。
+//
+// EM_REPLACESEL 要求 lParam 指向 **NUL 结尾**的 UTF-16 字符串。若缓冲没有终止 0，
+// 控件会越过缓冲末尾继续读堆内存，把垃圾字符插进控件文本
+// （评审探针曾观察到文本被污染成 "abZZZZZZര)"）。
+//
+// 断言：写 "a\x00b" 之后控件里的文本**恰好是 "a"**，没有多余字符，
+// 也没有越界读进来的内容；再写一次正常文本仍然正常。
+func TestEditReplaceSelWithNUL(t *testing.T) {
+	e := newTestEdit(t, true)
+
+	editReplaceSel(e, "a\x00b")
+	if got := editGetText(e); got != "a" {
+		t.Errorf("含 NUL 的字符串应被截断到第一个 NUL 之前，控件文本应为 \"a\"，实际 %q", got)
+	}
+	if got := editTextLength(e); got != 1 {
+		t.Errorf("控件文本长度应为 1，实际 %d", got)
+	}
+
+	// 同一分支之后再写正常文本仍然正常。
+	editReplaceSel(e, "ok")
+	if got := editGetText(e); got != "aok" {
+		t.Errorf("再次写入正常文本后控件内容应为 \"aok\"，实际 %q", got)
+	}
+}
+
+// TestEditUTF16IsNULTerminated 直接锁定缓冲的构造规则。
+//
+// 这条比集成测试更硬：集成测试能否失败取决于缓冲后面的堆内存是不是 0
+// （实测常常是 0，于是漏掉终止 0 也测不出来）；而这里断言的是构造规则本身。
+func TestEditUTF16IsNULTerminated(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want []uint16
+	}{
+		{"普通文本", "ok", []uint16{'o', 'k', 0}},
+		{"含 NUL 截断", "a\x00b", []uint16{'a', 0}},
+		{"以 NUL 开头", "\x00ab", []uint16{0}},
+		{"空串", "", []uint16{0}},
+		{"非 BMP 占两个码元", "😀", []uint16{0xD83D, 0xDE00, 0}},
+	}
+	for _, c := range cases {
+		got := editUTF16(c.in)
+		// 前 want 长度个码元必须逐个相等（含终止 0）。
+		if len(got) < len(c.want) {
+			t.Errorf("%s：缓冲太短：got=%v want 前 %d 个为 %v", c.name, got, len(c.want), c.want)
+			continue
+		}
+		for i, w := range c.want {
+			if got[i] != w {
+				t.Errorf("%s：第 %d 个码元应为 %#x，实际 %#x（缓冲 %v）", c.name, i, w, got[i], got)
+				break
+			}
+		}
+		// 终止 0 之后必须全是 0：控件万一越界读，读到的也只会是 0。
+		for i := len(c.want); i < len(got); i++ {
+			if got[i] != 0 {
+				t.Errorf("%s：终止 0 之后必须是 0，第 %d 个码元为 %#x（缓冲 %v）", c.name, i, got[i], got)
+				break
+			}
+		}
+	}
+}
+
+// TestEditTextLengthCountsUTF16Units 锁定长度以 **UTF-16 码元**计。
+//
+// emoji 等非 BMP 字符在 UTF-16 里占 2 个码元。这是 Task 5 里
+// "控件长度 == 账本 UTF-16 长度"守恒的基础：账本按 UTF-16 码元截断，
+// 控件长度也必须按码元算，两者才相等。
+func TestEditTextLengthCountsUTF16Units(t *testing.T) {
+	e := newTestEdit(t, true)
+
+	editReplaceSel(e, "a😀b")
+	// "a" + emoji(2 码元) + "b" = 4 个码元，3 个码点。
+	if got := editTextLength(e); got != 4 {
+		t.Errorf("文本长度应按 UTF-16 码元计为 4，实际 %d", got)
+	}
+	if got := len(utf16.Encode([]rune("a😀b"))); got != 4 {
+		t.Errorf("对照：UTF-16 码元数应为 4，实际 %d", got)
+	}
+	if got := editGetText(e); got != "a😀b" {
+		t.Errorf("控件文本应原样为 \"a😀b\"，实际 %q", got)
 	}
 }
 

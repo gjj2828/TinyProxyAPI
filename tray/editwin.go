@@ -40,8 +40,9 @@ func (e rawEdit) SendMessage(msg uint32, wParam, lParam uintptr) uintptr {
 
 // editTextLength 返回控件内文本的 UTF-16 码元数。
 //
-// 注意用 WM_GETTEXTLENGTH 而不是 EM_GETTEXTLENGTH：lxn/win 里没有后者，
-// 且 EM_GETTEXTLENGTH 在多行控件上返回的是"最大行长度"而非文本总长。
+// 用 WM_GETTEXTLENGTH：Win32 里压根没有 EM_GETTEXTLENGTH 这个消息
+// （lxn/win 自然也没有），而取"最大行长度"是 EM_LINELENGTH 的语义，
+// 不能拿来当文本总长用。
 func editTextLength(e editor) int {
 	return int(e.SendMessage(win.WM_GETTEXTLENGTH, 0, 0))
 }
@@ -61,9 +62,11 @@ func editGetTextUnits(e editor) []uint16 {
 	n := editTextLength(e)
 	buf := make([]uint16, n+1)
 	copied := int(e.SendMessage(win.WM_GETTEXT, uintptr(len(buf)), uintptr(unsafe.Pointer(&buf[0]))))
-	if copied < len(buf) {
-		buf[copied] = 0
+	if copied < 0 || copied > len(buf) {
+		return nil
 	}
+	// WM_GETTEXT 在 buf[copied] 处写了终止 0，这里按实际拷到的长度截断，
+	// 不把终止 0 带出去（调用方要的是纯码元切片）。
 	return buf[:copied]
 }
 
@@ -72,21 +75,30 @@ func editGetTextUnits(e editor) []uint16 {
 // wParam 传 1（"替换选区"）：这样插入后光标会落在新文本末尾，
 // 连续调用即是"往末尾追加"。
 func editReplaceSel(e editor, s string) {
-	buf, err := syscall.UTF16FromString(s)
-	if err != nil {
-		// 含 NUL 的字符串无法原样交给控件，截断到第一个 NUL 之前。
-		buf = nil
-		for _, u := range utf16.Encode([]rune(s)) {
-			if u == 0 {
-				break
-			}
-			buf = append(buf, u)
-		}
-	}
+	buf := editUTF16(s)
 	if len(buf) == 0 {
 		return
 	}
 	e.SendMessage(win.EM_REPLACESEL, 1, uintptr(unsafe.Pointer(&buf[0])))
+}
+
+// editUTF16 把 s 转成**NUL 结尾**的 UTF-16 缓冲，供 EM_REPLACESEL 使用。
+//
+// 两点讲究：
+//   - 遇到第一个 NUL 就截断。控件按 C 字符串读文本，含 NUL 的串没法原样送进去，
+//     截断后的内容才不会和终止符混在一起。
+//   - 末尾必须有终止 0。少了它，控件会越过缓冲末尾继续读堆内存，
+//     把读到的垃圾字节插进控件文本（曾观察到文本被污染成 "abZZZZZZര)"）。
+//     这里额外多留几格并保持全 0，万一控件越界读，读到的也是 0 而不是堆垃圾。
+func editUTF16(s string) []uint16 {
+	units := utf16.Encode([]rune(s))
+	n := 0
+	for n < len(units) && units[n] != 0 {
+		n++
+	}
+	buf := make([]uint16, n+4) // make 保证尾部几格为 0
+	copy(buf, units[:n])
+	return buf
 }
 
 // editSetSelection 把选区设为 [start, end)。
