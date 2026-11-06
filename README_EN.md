@@ -99,7 +99,7 @@ Logs are also written to disk, by default to `~/.tinyproxyapi/logs/tinyproxyapi.
 
 | Key | Default | Description |
 |---|---|---|
-| `max_lines` | `1000` | Maximum number of log lines kept in the window; the oldest half is dropped when exceeded. `0` means unlimited |
+| `max_lines` | `1000` | Maximum number of **hard lines** kept in the window (a log entry that contains embedded newlines counts as several lines); the oldest half is dropped when exceeded. `0` means unlimited |
 | `log_to_file` | `true` | Whether logs are written to the log file; `false` writes to the window only |
 | `max_file_mb` | `1` | Size limit of a single log file in MB; the file rotates when exceeded. `0` disables rotation by size |
 | `keep_files` | `3` | Total number of log files kept (**including the current file**); the default means the current file plus 2 backups |
@@ -117,7 +117,8 @@ keep_files = 3
 - **Negative values are a configuration error**: a negative `max_lines`, `max_file_mb` or `keep_files` makes config loading fail with an error dialog (same handling as a negative `rpm`).
 - **Hot reload**: a change to `max_lines` takes effect immediately; `log_to_file = false` closes the file right away and no file is written afterwards; changes to `max_file_mb` and `keep_files` take effect **at the next rotation**.
 - **Startup marker**: every start writes a line `===== TinyProxyAPI started 2026-11-05 12:00:00 =====` at the **beginning of the content written by that run**, making different runs easy to tell apart. The log file is opened in append mode and is kept across restarts, so the marker of the second start appears **after** the previous run's content, not at the very beginning of the file.
-- **Graceful degradation**: if writing the log file fails (disk full, unwritable directory, ...), the proxy falls back to window-only logging and keeps running normally.
+- **Graceful degradation**: if writing the log file fails (disk full, unwritable directory, ...), the program keeps **retrying**; only after **3 consecutive failures** does it fall back to window-only logging, and the proxy keeps running normally.
+- **A failed rotation does not degrade anything**: when the rotation itself fails (for example the backup file is held open by another program), the current log entry has **already been written** to the current file, so file logging keeps working and only a warning is added to the window.
 
 ### Running
 
