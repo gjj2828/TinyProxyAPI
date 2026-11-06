@@ -3,6 +3,7 @@ package logfile
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -129,5 +130,126 @@ func TestDefaultPathIsAbsolute(t *testing.T) {
 	}
 	if filepath.Base(p) != "tinyproxyapi.log" {
 		t.Errorf("DefaultPath 文件名应为 tinyproxyapi.log，得到 %q", filepath.Base(p))
+	}
+}
+
+// countLogFiles 统计日志文件本身的份数（当前文件 path 加上 path.N 备份）。
+func countLogFiles(t *testing.T, path string) int {
+	t.Helper()
+
+	dir := filepath.Dir(path)
+	base := filepath.Base(path)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	count := 0
+	for _, e := range entries {
+		name := e.Name()
+		if name == base {
+			count++
+			continue
+		}
+		if !strings.HasPrefix(name, base+".") {
+			continue
+		}
+		if _, convErr := strconv.Atoi(name[len(base)+1:]); convErr == nil {
+			count++
+		}
+	}
+	return count
+}
+
+// TestSetLimitsShrinkingKeepConvergesFileCount 验证 keep 在运行期被调小后，
+// 下一次轮转会把磁盘上的日志文件份数收敛到 <= keep（含当前文件），
+// 并且当前文件仍可继续写入。
+func TestSetLimitsShrinkingKeepConvergesFileCount(t *testing.T) {
+	for _, newKeep := range []int{2, 1} {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "tinyproxyapi.log")
+		w, err := New(path, 50, 3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer w.Close()
+
+		// 写三轮：每轮都触发轮转，最终留下当前文件 + .1 + .2 共 3 份。
+		for i := 0; i < 3; i++ {
+			if _, err := w.Write([]byte(strings.Repeat("x", 40))); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := countLogFiles(t, path); got != 3 {
+			t.Fatalf("keep=3 时应留下 3 份日志文件，实际 %d", got)
+		}
+
+		// 把 keep 调小，下一轮转必须收敛到 <= newKeep。
+		w.SetLimits(50, newKeep)
+		if _, err := w.Write([]byte(strings.Repeat("y", 40))); err != nil {
+			t.Fatal(err)
+		}
+		if got := countLogFiles(t, path); got > newKeep {
+			t.Errorf("keep 调小到 %d 后轮转，磁盘文件数应 <= %d，实际 %d", newKeep, newKeep, got)
+		}
+
+		// 当前文件必须仍可继续写入。
+		if _, err := w.Write([]byte(strings.Repeat("z", 40))); err != nil {
+			t.Fatalf("keep 调小后当前文件应仍可写入: %v", err)
+		}
+		if got := countLogFiles(t, path); got > newKeep {
+			t.Errorf("再次轮转后磁盘文件数应 <= %d，实际 %d", newKeep, got)
+		}
+	}
+}
+
+// TestRotateFailureKeepsWriterUsable 验证轮转失败（如备份被占用）后，
+// 写入器不会永久失效：当前文件仍能继续追加，错误也不会退化成
+// 「日志文件未打开」这种误导性的信息。
+func TestRotateFailureKeepsWriterUsable(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "tinyproxyapi.log")
+	w, err := New(path, 50, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+
+	if _, err := w.Write([]byte(strings.Repeat("a", 40))); err != nil {
+		t.Fatal(err)
+	}
+
+	// 占用 .1：Windows 上被打开的文件不允许改名，轮转必然失败。
+	lock, err := os.OpenFile(path+".1", os.O_CREATE|os.O_RDWR, 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	n, err := w.Write([]byte(strings.Repeat("b", 40)))
+	if err == nil {
+		t.Fatal("备份被占用时轮转应返回错误")
+	}
+	if strings.Contains(err.Error(), "日志文件未打开") {
+		t.Errorf("轮转失败后不应退化为「日志文件未打开」: %v", err)
+	}
+	if n != 40 {
+		t.Errorf("轮转失败后仍应把内容追加到当前文件，n = %d, want 40", n)
+	}
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) != 80 {
+		t.Errorf("当前文件应为 80 字节（旧 40 + 新 40），实际 %d", len(data))
+	}
+
+	// 占用解除后，轮转与写入应恢复正常。
+	lock.Close()
+	if _, err := w.Write([]byte(strings.Repeat("c", 40))); err != nil {
+		t.Errorf("占用解除后写入应恢复正常: %v", err)
+	}
+	if _, err := os.Stat(path + ".1"); err != nil {
+		t.Errorf("占用解除后应能正常轮转出 %s.1: %v", path, err)
 	}
 }

@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -134,6 +135,9 @@ func openLog(path string) (*os.File, error) {
 //
 // 写入前先判断是否需要轮转：maxBytes > 0 且「当前大小 + 本次写入长度」超过上限时，
 // 先轮转再写。写入失败返回错误，绝不 panic、也不吞掉错误。
+//
+// 轮转失败（例如备份文件被其它进程占用）时：轮转错误照常返回给调用方，
+// 但内容仍会追加到当前文件——轮转失败不应让日志就此停摆。
 func (w *Writer) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -146,9 +150,24 @@ func (w *Writer) Write(p []byte) (int, error) {
 	}
 
 	if w.maxBytes > 0 && w.size+int64(len(p)) > w.maxBytes {
-		if err := w.rotate(); err != nil {
-			return 0, err
+		if rotErr := w.rotate(); rotErr != nil {
+			// 轮转失败：写入通道已尽力恢复（见 recover），本次内容仍追加到当前文件，
+			// 轮转错误照常返回给调用方，不吞掉。
+			n, wErr := w.writeLocked(p)
+			if wErr != nil {
+				return n, wErr
+			}
+			return n, rotErr
 		}
+	}
+
+	return w.writeLocked(p)
+}
+
+// writeLocked 把内容追加到当前文件并更新大小。调用方必须持有锁。
+func (w *Writer) writeLocked(p []byte) (int, error) {
+	if w.file == nil {
+		return 0, fmt.Errorf("logfile: 日志文件未打开")
 	}
 
 	n, err := w.file.Write(p)
@@ -159,15 +178,38 @@ func (w *Writer) Write(p []byte) (int, error) {
 	return n, nil
 }
 
-// rotate 轮转日志文件：关闭当前文件 → 后移备份 → 当前文件改名成 .1 → 重新打开新文件。
+// rotate 轮转日志文件：关闭当前文件 → 清理越界备份 → 后移备份 → 当前文件改名成 .1
+// → 重新打开新文件。
 //
 // 重开新文件用追加而非截断：万一改名失败，当前文件的内容不能丢。
+//
+// 轮转过程中任何一步失败，都会调用 recover 尽力用 APPEND 重开当前文件，
+// 保证写入通道不会因为一次失败的轮转而永久失效。
 func (w *Writer) rotate() error {
 	if w.file != nil {
 		if err := w.file.Close(); err != nil {
+			w.recover()
 			return fmt.Errorf("logfile: 关闭日志文件 %s 失败: %w", w.path, err)
 		}
 		w.file = nil
+	}
+
+	if err := w.rotateFiles(); err != nil {
+		// 轮转失败：尽力恢复写入通道，错误照常返回给调用方。
+		w.recover()
+		return err
+	}
+
+	w.size = 0
+	return nil
+}
+
+// rotateFiles 只做文件层面的轮转，不负责失败恢复。调用方必须持有锁。
+func (w *Writer) rotateFiles() error {
+	// 清理索引 >= keep 的历史备份。keep 在运行期被调小后，越界的备份必须一并
+	// 删除，否则磁盘上的份数会超过 keep，占用上界 keep×maxBytes 也会被破坏。
+	if err := removeStaleBackups(w.path, w.keep); err != nil {
+		return err
 	}
 
 	if w.keep <= 1 {
@@ -198,7 +240,58 @@ func (w *Writer) rotate() error {
 		return err
 	}
 	w.file = file
-	w.size = 0
+	return nil
+}
+
+// recover 尽力恢复写入通道：用 APPEND 重开当前文件，并按文件实际大小修正 size。
+//
+// 轮转失败后调用，保证写入器不会永久停在「文件未打开」的状态。
+func (w *Writer) recover() {
+	if w.file != nil {
+		return
+	}
+
+	file, err := openLog(w.path)
+	if err != nil {
+		return
+	}
+	w.file = file
+	if st, statErr := file.Stat(); statErr == nil {
+		w.size = st.Size()
+	}
+}
+
+// removeStaleBackups 删除索引 >= keep 的历史备份（path.2、path.3……）。
+//
+// 目录里可能有此前以更大的 keep 留下的备份，只按固定下标清理会漏掉它们，
+// 因此这里扫描目录，把所有「基名 + . + 数字」形式且索引 >= keep 的文件删掉。
+func removeStaleBackups(path string, keep int) error {
+	dir := filepath.Dir(path)
+	base := filepath.Base(path)
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("logfile: 读取日志目录 %s 失败: %w", dir, err)
+	}
+
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasPrefix(name, base+".") {
+			continue
+		}
+		idx, convErr := strconv.Atoi(name[len(base)+1:])
+		if convErr != nil || idx < keep {
+			continue
+		}
+		stale := filepath.Join(dir, name)
+		if err := os.Remove(stale); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("logfile: 删除越界备份 %s 失败: %w", stale, err)
+		}
+	}
+
 	return nil
 }
 
