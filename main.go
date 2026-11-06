@@ -9,12 +9,15 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"github.com/gjj2828/TinyProxyAPI/config"
 	"github.com/gjj2828/TinyProxyAPI/handler"
 	"github.com/gjj2828/TinyProxyAPI/limiter"
+	"github.com/gjj2828/TinyProxyAPI/logfile"
 	"github.com/gjj2828/TinyProxyAPI/matcher"
 	"github.com/gjj2828/TinyProxyAPI/signal"
 	"github.com/gjj2828/TinyProxyAPI/state"
@@ -94,7 +97,8 @@ func applyLimits(cfg *config.Config, reg *limiter.Registry) {
 	reg.SetLimits(limits)
 }
 
-// applyReload 执行一次配置热重载：同步各平台的 rpm 上限并替换 matcher。
+// applyReload 执行一次配置热重载：同步各平台的 rpm 上限并替换 matcher，
+// 并把新的日志配置推给日志出口。
 //
 // 注册表由调用方持有并跨重载复用（这里绝不重建），因此同一 platform id
 // 的限流器始终是同一个，窗口内已用的配额不会因为改配置而清零——
@@ -102,9 +106,13 @@ func applyLimits(cfg *config.Config, reg *limiter.Registry) {
 //
 // 顺序固定为先同步上限、再替换 matcher：这样在 matcher 换掉之前，
 // 上限已经是最新的。
-func applyReload(newCfg *config.Config, reg *limiter.Registry, h *handler.ProxyHandler) {
+//
+// sink 为 nil 时跳过日志配置推送（(*logSink)(nil).Apply 是安全的空操作），
+// 这样不涉及日志的调用方（测试）无需准备 sink。
+func applyReload(newCfg *config.Config, reg *limiter.Registry, h *handler.ProxyHandler, sink *logSink) {
 	applyLimits(newCfg, reg)
 	h.Update(matcher.NewMatcher(newCfg))
+	sink.Apply(newCfg.Log)
 }
 
 // toggleLogWindow 切换日志窗口可见性，并同步托盘菜单勾选状态。
@@ -211,8 +219,33 @@ func main() {
 		logWin.Show()
 	}
 
-	// 将日志输出重定向到日志窗口
-	log.SetOutput(&logWriter{logWin: logWin})
+	// 日志双出口：窗口 + 按体积轮转的日志文件。
+	//
+	// 装配顺序：先建 sink 并设好窗口上限，再按配置打开日志文件，
+	// 最后把 log 包的输出口指向 sink。打开文件失败时降级为「只写窗口」，
+	// 原因写进窗口（此时日志出口还没接上，不能指望 log 包）。
+	sink := &logSink{win: logWin}
+	sink.win.SetMaxLines(conf.Log.MaxLines)
+	if conf.Log.LogToFile {
+		path, pathErr := logfile.DefaultPath()
+		if pathErr != nil {
+			logWin.AppendText("warn: log file disabled: " + pathErr.Error() + "\n")
+		} else {
+			w, fileErr := logfile.New(path, int64(conf.Log.MaxFileMB)*1024*1024, conf.Log.KeepFiles)
+			if fileErr != nil {
+				logWin.AppendText("warn: log file disabled: " + fileErr.Error() + "\n")
+			} else {
+				if _, markerErr := w.Write([]byte(logfile.StartupMarker(time.Now()))); markerErr != nil {
+					logWin.AppendText("warn: log file write failed: " + markerErr.Error() + "\n")
+				}
+				sink.file = w
+				sink.path = path
+			}
+		}
+	}
+
+	// 将日志输出重定向到窗口与日志文件
+	log.SetOutput(sink)
 	log.SetFlags(log.LstdFlags)
 
 	// 创建托盘；菜单在 NewTray 内部一次性构建，编排逻辑全部在本文件
@@ -233,6 +266,8 @@ func main() {
 			if tr != nil {
 				tr.Destroy()
 			}
+			// 先关日志文件：保证句柄释放、尾部内容落盘，再退出进程。
+			_ = sink.Close()
 			if logWin != nil {
 				logWin.Hide()
 			}
@@ -316,7 +351,7 @@ func main() {
 			// 这样 HTTP server 持有的 handler 永远不变，但 ServeHTTP
 			// 内部每次都会 Load 最新 matcher，新请求立即走新配置；
 			// 注册表不重建，因此窗口历史（已用配额）得以保留。
-			applyReload(newCfg, registry, h)
+			applyReload(newCfg, registry, h, sink)
 			// 注意：这里**不要**把 newCfg 写回全局 conf。
 			// 启动之后全局 conf 再无人读取（matcher 与限流上限都持有各自的快照），
 			// 这次写入既是无用功，又会和读取 conf 的 goroutine 形成数据竞争。
@@ -338,14 +373,137 @@ func main() {
 	tr.MainWindow().Run()
 }
 
-// logWriter 实现 io.Writer，将日志写入日志窗口
-type logWriter struct {
-	logWin *tray.LogWindow
+// logWindow 是日志窗口的最小接口：*tray.LogWindow 天然满足它，
+// 测试里用假窗口实现，便于断言「窗口收到了什么」。
+type logWindow interface {
+	AppendText(text string)
+	SetMaxLines(n int)
 }
 
-func (w *logWriter) Write(p []byte) (n int, err error) {
-	if w.logWin != nil {
-		w.logWin.AppendText(string(p))
+// logSink 实现 io.Writer，把每条日志同时送到日志窗口与日志文件。
+//
+// 两个出口**各写各的**，不用 io.MultiWriter 串起来：两边的失败处理不同
+// ——窗口侧写失败可以忽略（控件只是显示），文件侧写失败要降级并告警；
+// 串起来的话其中一边的错误会连累另一边。
+//
+// 死锁红线：Write 内部**禁止调用任何 log.* 函数**。log 包在 out.Write 期间
+// 持有 outMu，同一个 goroutine 二次调用会自锁。失败上报只能直接写窗口控件。
+type logSink struct {
+	mu   sync.Mutex
+	win  logWindow
+	file *logfile.Writer
+	path string
+}
+
+// Write 把一条日志写到窗口与文件。
+//
+// 返回值恒为 len(p), nil：日志写失败不应让 log 包报错（那会把日志失败
+// 放大成调用方的错误）。文件写失败时把原因写进窗口并放弃文件日志
+// （s.file 置 nil），避免每条日志都刷一次错误；代理继续正常运行。
+//
+// 锁的边界：窗口调用（AppendText / SetMaxLines）是向 UI 线程发消息的阻塞式
+// 远程调用，**不能**在持有 s.mu 时调用——否则「UI 线程写日志 → 等 s.mu」
+// 与「热重载持 s.mu → 等 UI 线程」会互锁。故窗口调用一律在锁外。
+func (s *logSink) Write(p []byte) (int, error) {
+	if s == nil {
+		return len(p), nil
 	}
+
+	if s.win != nil {
+		// 窗口侧由 *tray.LogWindow 自己做 CRLF 规范化与行数截断。
+		s.win.AppendText(string(p))
+	}
+
+	s.mu.Lock()
+	var fileErr error
+	if s.file != nil {
+		// 文件侧独立做一次 CRLF 规范化。
+		if _, fileErr = s.file.Write([]byte(logfile.ToCRLF(string(p)))); fileErr != nil {
+			// 放弃文件日志，避免每条日志都刷一次错误。
+			s.file = nil
+		}
+	}
+	s.mu.Unlock()
+
+	if fileErr != nil && s.win != nil {
+		// 失败上报只能走窗口：此处调用 log.* 会死锁（见类型注释）。
+		s.win.AppendText("warn: log file write failed: " + fileErr.Error() + "\n")
+	}
+
 	return len(p), nil
 }
+
+// Apply 按新配置调整日志出口，用于配置热重载。
+//
+// 窗口行数上限立刻生效（窗口侧会立即裁剪）。文件侧：
+//   - log_to_file = false：关闭文件并置 nil，此后不再写文件；
+//   - log_to_file = true：文件没开就按 path 打开，已开则只改轮转参数
+//     （SetLimits 在下次轮转时生效，不重建文件）。
+//
+// 打开失败只降级（保持文件关闭），失败原因写进窗口——不调用 log.*。
+func (s *logSink) Apply(cfg config.LogConfig) {
+	if s == nil {
+		return
+	}
+
+	// 窗口调用在锁外（见 Write 的锁边界说明）。
+	if s.win != nil {
+		s.win.SetMaxLines(cfg.MaxLines)
+	}
+
+	maxBytes := int64(cfg.MaxFileMB) * 1024 * 1024
+	keep := cfg.KeepFiles
+
+	var failErr error
+	s.mu.Lock()
+	switch {
+	case !cfg.LogToFile:
+		if s.file != nil {
+			_ = s.file.Close()
+			s.file = nil
+		}
+	case s.file != nil:
+		// 单文件上限与保留份数在下次轮转时生效，故只更新参数、不重建文件。
+		s.file.SetLimits(maxBytes, keep)
+	default:
+		path := s.path
+		if path == "" {
+			resolved, err := logfile.DefaultPath()
+			if err != nil {
+				failErr = err
+				break
+			}
+			path = resolved
+			s.path = resolved
+		}
+		w, err := logfile.New(path, maxBytes, keep)
+		if err != nil {
+			failErr = err
+			break
+		}
+		s.file = w
+	}
+	s.mu.Unlock()
+
+	if failErr != nil && s.win != nil {
+		s.win.AppendText("warn: log file disabled: " + failErr.Error() + "\n")
+	}
+}
+
+// Close 关闭日志文件（若已打开）。退出前调用，保证文件句柄释放、尾部内容落盘。
+func (s *logSink) Close() error {
+	if s == nil {
+		return nil
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.file == nil {
+		return nil
+	}
+	err := s.file.Close()
+	s.file = nil
+	return err
+}
+

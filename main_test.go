@@ -232,8 +232,8 @@ func TestApplyReload_KeepsWindowHistoryAcrossReload(t *testing.T) {
 		t.Fatal(err)
 	}
 	// 连续走两次重载路径（与 main.go 的热重载 goroutine 走同一条代码路径）。
-	applyReload(cfg, reg, h)
-	applyReload(cfg, reg, h)
+	applyReload(cfg, reg, h, nil)
+	applyReload(cfg, reg, h, nil)
 	count, _ := reg.Stats("p")
 	if count != 1 {
 		t.Errorf("重载后窗口历史应保留，期望 1 实际 %d", count)
