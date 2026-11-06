@@ -133,6 +133,45 @@ func TestDefaultPath(t *testing.T) {
 	}
 }
 
+// TestDefaultPathEnvHomeOverride 验证 TINYPROXYAPI_HOME 设为非空时，
+// DefaultPath 把状态文件搬到该目录下（目录结构不变：<root>/.tinyproxyapi/state.json），
+// 用于并行跑多个实例（如 worktree 验收）时的隔离。
+func TestDefaultPathEnvHomeOverride(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("TINYPROXYAPI_HOME", root)
+
+	p, err := DefaultPath()
+	if err != nil {
+		t.Fatalf("DefaultPath 返回错误: %v", err)
+	}
+	want := filepath.Join(root, ".tinyproxyapi", "state.json")
+	if p != want {
+		t.Errorf("TINYPROXYAPI_HOME 应被优先采用\n期望: %s\n实际: %s", want, p)
+	}
+	if !filepath.IsAbs(p) {
+		t.Errorf("路径应为绝对路径，实际为: %s", p)
+	}
+}
+
+// TestDefaultPathEmptyEnvHomeUsesRealHome 是守卫测试：环境变量未设置或置空时，
+// 行为必须与引入该变量之前完全一致（真实家目录优先），防止默认路径被意外改变。
+func TestDefaultPathEmptyEnvHomeUsesRealHome(t *testing.T) {
+	home, herr := os.UserHomeDir()
+	if herr != nil || home == "" {
+		t.Skipf("当前环境取不到家目录，跳过: err=%v", herr)
+	}
+	t.Setenv("TINYPROXYAPI_HOME", "")
+
+	p, err := DefaultPath()
+	if err != nil {
+		t.Fatalf("DefaultPath 返回错误: %v", err)
+	}
+	want := filepath.Join(home, ".tinyproxyapi", "state.json")
+	if p != want {
+		t.Errorf("环境变量置空应走真实家目录\n期望: %s\n实际: %s", want, p)
+	}
+}
+
 // 验证 Save 在父目录尚不存在时能自动创建父目录并成功写入。
 func TestSave_CreatesDirectory(t *testing.T) {
 	dir := t.TempDir()

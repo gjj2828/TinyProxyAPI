@@ -134,6 +134,51 @@ func TestDefaultPathIsAbsolute(t *testing.T) {
 	}
 }
 
+// TestDefaultDirEnvHomeOverride 验证 TINYPROXYAPI_HOME 设为非空时，
+// DefaultDir / DefaultPath 把日志搬到该目录下（结构不变：<root>/.tinyproxyapi/logs/…），
+// 用于并行跑多个实例（如 worktree 验收）时的隔离。
+func TestDefaultDirEnvHomeOverride(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("TINYPROXYAPI_HOME", root)
+
+	dir, err := DefaultDir()
+	if err != nil {
+		t.Fatalf("DefaultDir 返回错误: %v", err)
+	}
+	wantDir := filepath.Join(root, ".tinyproxyapi", "logs")
+	if dir != wantDir {
+		t.Errorf("TINYPROXYAPI_HOME 应被优先采用\n期望: %s\n实际: %s", wantDir, dir)
+	}
+
+	p, perr := DefaultPath()
+	if perr != nil {
+		t.Fatalf("DefaultPath 返回错误: %v", perr)
+	}
+	wantPath := filepath.Join(wantDir, "tinyproxyapi.log")
+	if p != wantPath {
+		t.Errorf("日志路径应随 DefaultDir 一起搬家\n期望: %s\n实际: %s", wantPath, p)
+	}
+}
+
+// TestDefaultDirEmptyEnvHomeFallsBack 是守卫测试：环境变量未设置或置空时，
+// 行为必须与引入该变量之前完全一致（真实家目录优先）。
+func TestDefaultDirEmptyEnvHomeFallsBack(t *testing.T) {
+	home, herr := os.UserHomeDir()
+	if herr != nil || home == "" {
+		t.Skipf("当前环境取不到家目录，跳过: err=%v", herr)
+	}
+	t.Setenv("TINYPROXYAPI_HOME", "")
+
+	dir, err := DefaultDir()
+	if err != nil {
+		t.Fatalf("DefaultDir 返回错误: %v", err)
+	}
+	want := filepath.Join(home, ".tinyproxyapi", "logs")
+	if dir != want {
+		t.Errorf("环境变量置空应走真实家目录\n期望: %s\n实际: %s", want, dir)
+	}
+}
+
 // countLogFiles 统计日志文件本身的份数（当前文件 path 加上 path.N 备份）。
 func countLogFiles(t *testing.T, path string) int {
 	t.Helper()

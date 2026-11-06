@@ -37,11 +37,22 @@ func StartupMarker(now time.Time) string {
 	return "===== TinyProxyAPI started " + now.Format("2006-01-02 15:04:05") + " =====\r\n"
 }
 
+// envHomeDir 是覆盖家目录的环境变量名，语义与 state 包的同名常量一致：
+// 设为非空时，本包与 state 包的默认落盘根目录都改为该值。
+const envHomeDir = "TINYPROXYAPI_HOME"
+
 // DefaultDir 返回日志目录 ~/.tinyproxyapi/logs。
 //
-// 降级顺序与 state.DefaultPath 一致：家目录 → 可执行文件所在目录 → 系统临时目录。
+// 降级顺序与 state.DefaultPath 一致：TINYPROXYAPI_HOME（非空）→ 家目录 →
+// 可执行文件所在目录 → 系统临时目录。
 // 任何一步都返回绝对路径；三步全失败时返回错误。
 func DefaultDir() (string, error) {
+	if root := os.Getenv(envHomeDir); root != "" {
+		if abs, absErr := filepath.Abs(root); absErr == nil {
+			return filepath.Join(abs, ".tinyproxyapi", "logs"), nil
+		}
+		// Abs 失败只可能是 os.Getwd 失败；此时忽略该变量，继续走降级链
+	}
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
 		return filepath.Join(home, ".tinyproxyapi", "logs"), nil
 	}

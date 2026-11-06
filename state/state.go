@@ -44,9 +44,25 @@ func Load(path string) *State {
 	return s
 }
 
+// envHomeDir 是覆盖家目录的环境变量名：设为非空时，state 与 logfile 两个包的
+// 默认落盘根目录都从真实家目录改为该值（两包共用同一语义，各读一次、各自兜底）。
+//
+// 用途：并行运行多个实例（如在 worktree 里验收新特性）时隔离 state.json 与
+// 日志文件，避免两个实例互相覆盖、日志轮转互相踩踏。
+const envHomeDir = "TINYPROXYAPI_HOME"
+
 // DefaultPath 返回状态文件的默认存储路径 ~/.tinyproxyapi/state.json。
 // 若获取用户家目录失败，将优雅回退至可执行文件所在目录或系统临时目录。
+//
+// 环境变量 TINYPROXYAPI_HOME 优先级最高：设为非空时直接用它作为根目录；
+// 未设置或置空则走原有降级链，行为与引入该变量之前完全一致。
 func DefaultPath() (string, error) {
+	if root := os.Getenv(envHomeDir); root != "" {
+		if abs, absErr := filepath.Abs(root); absErr == nil {
+			return filepath.Join(abs, ".tinyproxyapi", "state.json"), nil
+		}
+		// Abs 失败只可能是 os.Getwd 失败；此时忽略该变量，继续走降级链
+	}
 	home, err := os.UserHomeDir()
 	if err == nil && home != "" {
 		return filepath.Join(home, ".tinyproxyapi", "state.json"), nil
