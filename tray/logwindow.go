@@ -132,6 +132,13 @@ func ShowLogWindow() (*LogWindow, error) {
 //
 // 第 2、6 步是"跟随底部"的关键：控件自己的自动滚动行为随窗口可见性变化，
 // 不可依赖（窗口一隐藏再显示，视口就漂了），所以视口位置由本方法显式接管。
+//
+// 线程模型：本方法（以及 SetMaxLines）全部通过向控件发消息来读写状态，
+// 因此从日志 goroutine 调用时，这些消息都是**跨线程阻塞式远程消息**。
+// 这一点对 editIsAtBottom 同样成立：它走 GetScrollInfo，而 GetScrollInfo 会向
+// 控件发 SBM_GETSCROLLINFO（控件不处理该消息时调用直接失败），并不是"只读
+// 内存、不发消息"的轻量查询。这与既有的 walk.TextEdit.AppendText 同属一个
+// 模型，本次不改变它。
 func (lw *LogWindow) AppendText(text string) {
 	if lw.edit == nil {
 		return
@@ -140,7 +147,8 @@ func (lw *LogWindow) AppendText(text string) {
 	// 1. 换行规范化。写入控件的文本与入账的文本必须是同一个字符串。
 	text = toCRLF(text)
 
-	// 2. 记录变更前状态。
+	// 2. 记录变更前状态。editIsAtBottom 内部会发 SBM_GETSCROLLINFO，
+	// 与本方法的其他消息一样是跨线程远程消息。
 	wasAtBottom := editIsAtBottom(lw.edit)
 	oldFirst := editFirstVisibleLine(lw.edit)
 	selS, selE := editGetSelection(lw.edit)
@@ -248,6 +256,8 @@ func (lw *LogWindow) SetMaxLines(n int) {
 		return
 	}
 
+	// 与 AppendText 一样，这里的每个状态读取都是发消息（editIsAtBottom 走
+	// GetScrollInfo，会发 SBM_GETSCROLLINFO），跨线程调用时是阻塞式远程消息。
 	wasAtBottom := editIsAtBottom(lw.edit)
 	oldFirst := editFirstVisibleLine(lw.edit)
 	selS, selE := editGetSelection(lw.edit)

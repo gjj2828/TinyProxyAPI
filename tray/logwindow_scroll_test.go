@@ -11,6 +11,8 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+
+	"github.com/lxn/win"
 )
 
 // newTestLogWindow 造一个不带真实窗口、只有 EDIT 控件的 LogWindow。
@@ -78,6 +80,52 @@ func TestAppendScrollsToBottomWhenWindowHidden(t *testing.T) {
 	}
 }
 
+// TestAppendScrollsToBottomWhenControlReallyHidden 用**真实可见性**验证
+// "控件不可见时追加也要把视口滚到底部"。
+//
+// 与 TestAppendScrollsToBottomWhenWindowHidden 的区别：后者只把 visibleFn 写死成
+// false，验的是分支；这里把父窗口真的 SW_HIDE 掉——子控件虽然带 WS_VISIBLE，
+// 父窗口隐藏时 IsWindowVisible 对它返回 false——visibleFn 读的是真实可见性。
+//
+// 这条真正回答的是："EM_LINESCROLL 在不可见控件上是否生效"。
+// 规格书的根因 3 说的正是这个场景：窗口隐藏时控件的自动滚动不生效，
+// 若我们的滚动消息在不可见控件上同样不生效，就必须另想办法（见报告）。
+func TestAppendScrollsToBottomWhenControlReallyHidden(t *testing.T) {
+	lw := newTestLogWindow(t, 0)
+	e := lw.edit
+
+	parent := win.GetParent(e.Handle())
+	if parent == 0 {
+		t.Fatal("取不到 EDIT 的父窗口")
+	}
+	// 先把父窗口显示出来（它在 -3000,-3000 的屏幕外，显示不会闪到桌面上）。
+	win.ShowWindow(parent, win.SW_SHOW)
+	// 可见性判定走真实可见性，不写死。
+	lw.visibleFn = func() bool { return win.IsWindowVisible(e.Handle()) }
+	if !lw.windowVisible() {
+		t.Fatal("父窗口显示后，控件应当可见")
+	}
+
+	for i := 0; i < 200; i++ {
+		lw.AppendText("2026/11/05 12:00:00 a log line\r\n")
+	}
+	editScrollLines(e, -30)
+	if editIsAtBottom(e) {
+		t.Fatal("上滚 30 行后不应再判定为贴底")
+	}
+
+	// 父窗口隐藏 → 控件随之不可见（IsWindowVisible 对子控件返回 false）。
+	win.ShowWindow(parent, win.SW_HIDE)
+	if lw.windowVisible() {
+		t.Fatal("父窗口隐藏后，控件应当不可见")
+	}
+
+	lw.AppendText("2026/11/05 12:01:00 a newer log line\r\n")
+	if !editIsAtBottom(e) {
+		t.Error("控件不可见时追加也应把视口滚到底部（EM_LINESCROLL 对不可见控件应仍然生效）")
+	}
+}
+
 func TestAppendPreservesUserSelection(t *testing.T) {
 	lw := newTestLogWindow(t, 0)
 	lw.AppendText("2026/11/05 12:00:00 first line\r\n")
@@ -123,17 +171,28 @@ func TestTruncationDropsOldestAndKeepsNewest(t *testing.T) {
 	}
 }
 
+// TestTruncationKeepsSameContentAtTop 锁定"截断后视口仍停在用户正在看的那段内容"。
+//
+// 每条日志都带序号，且日志条数远超一屏（否则内容装得下，视口根本不动，
+// 断言恒真）：写满上限 400 行后追加一条 → 触发截断，最旧的 201 行被裁掉，
+// 内容整体上移；视口必须跟着上移同样的行数，停在同一行内容上。
+//
+// 视口索引的精确值由 TestTruncationShiftsViewportByRemovedDisplayLines 断言，
+// 这里只断言"内容没跑掉"。
 func TestTruncationKeepsSameContentAtTop(t *testing.T) {
-	lw := newTestLogWindow(t, 20)
-	for i := 0; i < 40; i++ {
-		lw.AppendText("2026/11/05 12:00:00 line\r\n")
+	lw := newTestLogWindow(t, 400)
+	for i := 0; i < 400; i++ {
+		lw.AppendText(fmt.Sprintf("line %03d\r\n", i))
 	}
 	editScrollToBottom(lw.edit)
 	editScrollLines(lw.edit, -5)
 	before := editFirstVisibleLine(lw.edit)
 	topBefore := editGetLineText(lw.edit, before)
+	if topBefore == "" {
+		t.Fatalf("视口首行（第 %d 行）应有内容", before)
+	}
 
-	lw.AppendText("2026/11/05 12:09:00 NEWEST\r\n")
+	lw.AppendText("line 400\r\n")
 	after := editFirstVisibleLine(lw.edit)
 	if got := editGetLineText(lw.edit, after); got != topBefore {
 		t.Errorf("截断后视口应停在同一段内容：before=%q after=%q", topBefore, got)
