@@ -188,18 +188,66 @@ func TestEditLineCountAndGetLineText(t *testing.T) {
 	}
 }
 
-// TestEditSelection 覆盖选区的读写。
+// TestEditGetLineTextWithSoftWrap 覆盖软换行（控件宽度不够而折行）时的取行行为。
 //
-// editGetSelection 会先把选区移到"全部"再取 EM_GETSEL，
-// 因此返回的是"全文被选中"这一状态下的选区。
+// editGetLineText 的单位是**显示行**：软换行会把一条硬行拆成若干显示行，
+// 每段各自返回，依次拼接即为该硬行原文（折行处可能吞掉一个空格，
+// 因此断言时去掉空白再比较）。
+func TestEditGetLineTextWithSoftWrap(t *testing.T) {
+	e := newTestEdit(t, true)
+	words := make([]string, 0, 60)
+	for i := 0; i < 60; i++ {
+		words = append(words, fmt.Sprintf("w%02d", i))
+	}
+	line := strings.Join(words, " ")
+	editReplaceSel(e, line+"\r\n")
+
+	lines := editLineCount(e)
+	if lines < 2 {
+		t.Fatalf("这一行应该被软换行拆成多段，实际显示行数 %d", lines)
+	}
+	var joined strings.Builder
+	for i := 0; i < lines; i++ {
+		joined.WriteString(editGetLineText(e, i))
+	}
+	if got, want := strings.ReplaceAll(joined.String(), " ", ""), strings.ReplaceAll(line, " ", ""); got != want {
+		t.Errorf("各显示行片段拼接后应还原原文：\n got=%q\nwant=%q", got, want)
+	}
+}
+
+// TestEditSelection 覆盖选区的读写，并锁定 editGetSelection 是**纯读**。
+//
+// 这条性质是 Task 5「用户正在选中文本时新日志到来，选区内容与位置都不能被抢走」
+// 的前提：如果 editGetSelection 内部发过 EM_SETSEL（无论 (-1,-1) 还是 (0,-1)），
+// 用户的选区会被清掉，两边读到的都是 (0, 文本长度)，断言恒成立——测试假通过。
 func TestEditSelection(t *testing.T) {
 	e := newTestEdit(t, true)
-	editReplaceSel(e, "hello world")
+	// 文本要足够长，避免选区端点被控件钳位到文本末尾。
+	editReplaceSel(e, "hello world, this is a log line")
 
-	editSetSelection(e, 0, 5)
+	// 1. 设好选区后，读出来必须就是那个选区。
+	editSetSelection(e, 5, 12)
 	start, end := editGetSelection(e)
-	if start != 0 || end != int(editTextLength(e)) {
-		t.Errorf("选中全部后，selection 应为 (0,%d)，实际 (%d,%d)",
+	if start != 5 || end != 12 {
+		t.Errorf("选区 (5,12) 应被原样读回，实际 (%d,%d)", start, end)
+	}
+
+	// 2. 读选区不得改变选区。
+	var rawStart, rawEnd uint32
+	e.SendMessage(win.EM_GETSEL, uintptr(unsafe.Pointer(&rawStart)), uintptr(unsafe.Pointer(&rawEnd)))
+	if rawStart != 5 || rawEnd != 12 {
+		t.Errorf("editGetSelection 之后选区应仍是 (5,12)，实际 (%d,%d)——它必须是纯读",
+			rawStart, rawEnd)
+	}
+
+	// 3. 没有选中文本时返回光标位置（start == end），而不是"选中全部"。
+	editSetSelection(e, 3, 3)
+	start, end = editGetSelection(e)
+	if start != end {
+		t.Errorf("无选中文本时 start 应等于 end（光标位置），实际 (%d,%d)", start, end)
+	}
+	if start == 0 && end == int(editTextLength(e)) {
+		t.Errorf("无选中文本时不应返回 (0,%d) 这种选中全部，实际 (%d,%d)",
 			editTextLength(e), start, end)
 	}
 }

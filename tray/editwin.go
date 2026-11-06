@@ -94,19 +94,19 @@ func editSetSelection(e editor, start, end int) {
 	e.SendMessage(win.EM_SETSEL, uintptr(int32(start)), uintptr(int32(end)))
 }
 
-// editGetSelection 返回选区的起止位置。
+// editGetSelection 返回当前选区的起止位置。
 //
-// 先把选区移到"全部"，再取 EM_GETSEL：这样拿到的是一个确定的、与控件当前
-// 焦点位置无关的选区。
+// **纯读**：只发一条 EM_GETSEL，一个 EM_SETSEL 都不发。
 //
-// 注意实现与 brief 写的 EM_SETSEL(-1,-1) 不同，原因是实测：EM_SETSEL(-1,-1)
-// 并不会选中全部，而是把选区**折叠到当前光标处**（实测文本 "hello world"、
-// 先 EM_SETSEL(0,5) 再 EM_SETSEL(-1,-1)，EM_GETSEL 返回 (5,5) 而非 (0,11)）。
-// 真正"选中全部"的是 EM_SETSEL(0,-1)（同样条件下返回 (0,11)），
-// 因此这里用 EM_SETSEL(0,-1) 达成 brief 声明的语义。
+// 绝不能在这里用 EM_SETSEL 去"准备"选区：
+//   - EM_SETSEL(-1,-1) 并不是"选中全部"，实测它把选区**折叠到当前光标**
+//     （文本 "hello world"、先 EM_SETSEL(0,5) 再 EM_SETSEL(-1,-1)，
+//     EM_GETSEL 返回 (5,5) 而不是 (0,11)）；
+//   - EM_SETSEL(0,-1) 确实能选中全部，但会**清掉用户正在选中的文本**，
+//     而"用户选中的内容与位置不能被新日志抢走"正是要保住的行为。
+//
+// 没有选中文本时 EM_GETSEL 返回 start == end，即光标位置（空选区）。
 func editGetSelection(e editor) (int, int) {
-	negOne := int32(-1)
-	e.SendMessage(win.EM_SETSEL, 0, uintptr(negOne))
 	var start, end uint32
 	e.SendMessage(win.EM_GETSEL, uintptr(unsafe.Pointer(&start)), uintptr(unsafe.Pointer(&end)))
 	return int(start), int(end)
@@ -170,6 +170,13 @@ func editScrollToLine(e editor, target int) {
 // 实现用 EM_LINEINDEX + WM_GETTEXT，而不是 EM_GETLINE：实测 EM_GETLINE
 // 在**多行** EDIT 上一律返回 0（它只对单行控件有效），日志窗口用的正是多行控件。
 // EM_LINEINDEX 给出该显示行在全文中的起始字符位置，用相邻两行的位置切出这一行。
+//
+// 行为边界（按"显示行"计，与 EM_GETLINECOUNT、EM_GETFIRSTVISIBLELINE 一致）：
+//   - 硬换行（\r\n）分行的普通日志行：返回该行的完整文本，去掉行尾的 \r\n。
+//   - 软换行（控件宽度不够而折行）：返回的是该**显示行**对应的文本片段，
+//     即同一硬行被折开后的一段；把同一硬行的若干显示行片段依次拼起来
+//     即为该硬行的原文（片段边界落在折行处，不会截断字符）。
+//   - line 超出显示行范围：返回空串。
 func editGetLineText(e editor, line int) string {
 	// EM_LINEINDEX 对无效行号返回 -1（返回值为 32 位有符号数，
 	// 直接转 int 会得到 0xFFFFFFFF，必须先按 int32 截断）。
