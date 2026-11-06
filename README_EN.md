@@ -87,6 +87,36 @@ To enable the limit, add the `rpm` field to the platform configuration (see the 
 
 > `rpm` must be a non-negative integer; a negative value makes config loading fail with an error dialog.
 
+### Log Window and Log File
+
+The log window opened from the tray menu ("Show log") keeps the **most recent 1000 log lines** by default. When that limit is exceeded, the oldest half is dropped so the window cannot grow without bound.
+
+- **Scrollable and self-following**: the window has a vertical scrollbar; new lines are appended at the end and, while the viewport sits at the bottom, it follows the newest line automatically.
+- **Scrolling up pauses following**: after you scroll up manually, new lines no longer steal the viewport (you can read old logs undisturbed); scrolling back to the bottom resumes auto-following.
+- **Configurable**: the line limit is controlled by `[log].max_lines`; saving `config.toml` applies it **immediately** and trims the window right away.
+
+Logs are also written to disk, by default to `~/.tinyproxyapi/logs/tinyproxyapi.log`, and are **kept across restarts**. The file rotates by **size**: each file grows to at most 1MB by default, then rotates into a backup (`tinyproxyapi.log.1`, `.2`, ...), so disk usage has a hard upper bound.
+
+| Key | Default | Description |
+|---|---|---|
+| `max_lines` | `1000` | Maximum number of log lines kept in the window; the oldest half is dropped when exceeded. `0` means unlimited |
+| `log_to_file` | `true` | Whether logs are written to the log file; `false` writes to the window only |
+| `max_file_mb` | `1` | Size limit of a single log file in MB; the file rotates when exceeded. `0` disables rotation by size |
+| `keep_files` | `3` | Total number of log files kept (**including the current file**); the default means the current file plus 2 backups |
+
+```toml
+[log]
+max_lines = 1000
+log_to_file = true
+max_file_mb = 1
+keep_files = 3
+```
+
+- **Disk usage upper bound** = `keep_files × max_file_mb` (3MB by default). `keep_files = 3` means the current file plus 2 historical backups, not 3 historical files.
+- **Hot reload**: a change to `max_lines` takes effect immediately; `log_to_file = false` closes the file right away and no file is written afterwards; changes to `max_file_mb` and `keep_files` take effect **at the next rotation**.
+- **Startup marker**: every start writes a line `===== TinyProxyAPI started 2026-11-05 12:00:00 =====` at the beginning of the log file, making different runs easy to tell apart.
+- **Graceful degradation**: if writing the log file fails (disk full, unwritable directory, ...), the proxy falls back to window-only logging and keeps running normally.
+
 ### Running
 
 ```powershell
@@ -237,6 +267,8 @@ TinyProxyAPI/
 │   └── proxy.go       # Request handling
 ├── matcher/
 │   └── matcher.go     # Route matching
+├── logfile/
+│   └── logfile.go     # Rotating log file writer
 ├── signal/
 │   ├── sighup.go      # SIGHUP signal handling (Linux/Mac)
 │   └── watcher.go     # fsnotify file watching (cross-platform)

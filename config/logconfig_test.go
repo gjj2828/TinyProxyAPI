@@ -40,6 +40,30 @@ func TestLogMaxLinesZeroMeansUnlimited(t *testing.T) {
 	if cfg.Log.MaxLines != 0 { t.Errorf("显式 max_lines=0 应保留 0，实际 %d", cfg.Log.MaxLines) }
 }
 
+func TestLogMaxFileMBZeroMeansNoRotation(t *testing.T) {
+	p := writeConfig(t, "allowed_keys = [\"k\"]\n\n[log]\nmax_file_mb = 0\n")
+	cfg, err := LoadConfig(p)
+	if err != nil { t.Fatal(err) }
+	if cfg.Log.MaxFileMB != 0 { t.Errorf("显式 max_file_mb=0 应保留 0（不按体积轮转），实际 %d", cfg.Log.MaxFileMB) }
+}
+
+func TestLogKeepFilesZeroNormalizedToOne(t *testing.T) {
+	p := writeConfig(t, "allowed_keys = [\"k\"]\n\n[log]\nkeep_files = 0\n")
+	cfg, err := LoadConfig(p)
+	if err != nil { t.Fatal(err) }
+	if cfg.Log.KeepFiles != 1 { t.Errorf("显式 keep_files=0 应归一到 1，实际 %d", cfg.Log.KeepFiles) }
+}
+
+func TestExampleConfigParses(t *testing.T) {
+	p := filepath.Join("..", "config.toml.example")
+	cfg, err := LoadConfig(p)
+	if err != nil { t.Fatalf("解析 %s 失败: %v", p, err) }
+	if cfg.Log.MaxLines != 1000 { t.Errorf("示例配置 MaxLines 应为 1000，实际 %d", cfg.Log.MaxLines) }
+	if !cfg.Log.LogToFile { t.Error("示例配置 LogToFile 应为 true") }
+	if cfg.Log.MaxFileMB != 1 { t.Errorf("示例配置 MaxFileMB 应为 1，实际 %d", cfg.Log.MaxFileMB) }
+	if cfg.Log.KeepFiles != 3 { t.Errorf("示例配置 KeepFiles 应为 3，实际 %d", cfg.Log.KeepFiles) }
+}
+
 func TestLogNegativeValuesRejected(t *testing.T) {
 	for _, body := range []string{
 		"[log]\nmax_lines = -1\n",

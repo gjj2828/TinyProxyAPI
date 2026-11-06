@@ -16,7 +16,7 @@ const (
 	DefaultLogToFile = true
 	// DefaultMaxFileMB 是单个日志文件的默认体积上限（MB），0 表示不按体积轮转。
 	DefaultMaxFileMB = 1
-	// DefaultKeepFiles 是默认保留的历史日志文件个数。
+	// DefaultKeepFiles 是默认保留的日志文件总份数（含当前文件）。
 	DefaultKeepFiles = 3
 )
 
@@ -50,7 +50,7 @@ type LogConfig struct {
 	LogToFile bool
 	// MaxFileMB 是单个日志文件的体积上限（MB），0 表示不按体积轮转。
 	MaxFileMB int
-	// KeepFiles 是保留的历史日志文件个数。
+	// KeepFiles 是保留的日志文件总份数（含当前文件）。
 	KeepFiles int
 }
 

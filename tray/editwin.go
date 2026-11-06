@@ -142,6 +142,9 @@ func editLineCount(e editor) int {
 // 贴底时 NMax=200、NPage=43、NPos=158，正好等于 NMax-NPage+1；
 // 往上滚 3 行后 NPos=155，判定为 false。
 //
+// GetScrollInfo 并不是纯本地读取：它会向控件发送 SBM_GETSCROLLINFO 消息，
+// 跨线程调用时是阻塞式远程消息（与 EM_* 系列消息同性质）。
+//
 // GetScrollInfo 失败时（控件没有 WS_VSCROLL）返回 true：
 // 此时控件根本没有滚动条，无从谈起"离底部多远"，把"无法判定"当作"在底部"，
 // 行为退化成"总是跟随"，正是加滚动条之前的安全默认。
