@@ -107,8 +107,8 @@ func applyLimits(cfg *config.Config, reg *limiter.Registry) {
 // 顺序固定为先同步上限、再替换 matcher：这样在 matcher 换掉之前，
 // 上限已经是最新的。
 //
-// sink 为 nil 时跳过日志配置推送（(*logSink)(nil).Apply 是安全的空操作），
-// 这样不涉及日志的调用方（测试）无需准备 sink。
+// sink 为 nil 时，对它调用 Apply 走的是 nil 接收者的空操作，等价于跳过
+// 日志配置推送——这样不涉及日志的调用方（测试）无需准备 sink。
 func applyReload(newCfg *config.Config, reg *limiter.Registry, h *handler.ProxyHandler, sink *logSink) {
 	applyLimits(newCfg, reg)
 	h.Update(matcher.NewMatcher(newCfg))
@@ -237,9 +237,13 @@ func main() {
 			} else {
 				if _, markerErr := w.Write([]byte(logfile.StartupMarker(time.Now()))); markerErr != nil {
 					logWin.AppendText("warn: log file write failed: " + markerErr.Error() + "\n")
+					// 启动标记都写不进去，说明这个句柄不可用：关掉它并放弃文件日志，
+					// 否则每条日志都会先失败一次。
+					_ = w.Close()
+				} else {
+					sink.file = w
+					sink.path = path
 				}
-				sink.file = w
-				sink.path = path
 			}
 		}
 	}
@@ -420,6 +424,9 @@ func (s *logSink) Write(p []byte) (int, error) {
 		// 文件侧独立做一次 CRLF 规范化。
 		if _, fileErr = s.file.Write([]byte(logfile.ToCRLF(string(p)))); fileErr != nil {
 			// 放弃文件日志，避免每条日志都刷一次错误。
+			// 失效的句柄必须先关掉再置 nil：Windows 上不关的话句柄会一直占用到
+			// 进程退出，用户届时连日志文件都删不掉。
+			_ = s.file.Close()
 			s.file = nil
 		}
 	}
@@ -441,6 +448,7 @@ func (s *logSink) Write(p []byte) (int, error) {
 //     （SetLimits 在下次轮转时生效，不重建文件）。
 //
 // 打开失败只降级（保持文件关闭），失败原因写进窗口——不调用 log.*。
+// 关闭失败同样写进窗口：句柄没释放的话，用户可能连日志文件都删不掉。
 func (s *logSink) Apply(cfg config.LogConfig) {
 	if s == nil {
 		return
@@ -455,11 +463,13 @@ func (s *logSink) Apply(cfg config.LogConfig) {
 	keep := cfg.KeepFiles
 
 	var failErr error
+	var closeErr error
 	s.mu.Lock()
 	switch {
 	case !cfg.LogToFile:
 		if s.file != nil {
-			_ = s.file.Close()
+			// 关闭失败要被看到：句柄没释放的话用户可能删不掉日志文件。
+			closeErr = s.file.Close()
 			s.file = nil
 		}
 	case s.file != nil:
@@ -488,6 +498,9 @@ func (s *logSink) Apply(cfg config.LogConfig) {
 	if failErr != nil && s.win != nil {
 		s.win.AppendText("warn: log file disabled: " + failErr.Error() + "\n")
 	}
+	if closeErr != nil && s.win != nil {
+		s.win.AppendText("warn: log file close failed: " + closeErr.Error() + "\n")
+	}
 }
 
 // Close 关闭日志文件（若已打开）。退出前调用，保证文件句柄释放、尾部内容落盘。
@@ -506,4 +519,3 @@ func (s *logSink) Close() error {
 	s.file = nil
 	return err
 }
-
