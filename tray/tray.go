@@ -55,7 +55,10 @@ type Handlers struct {
 	OnToggleLog     func()
 	OnLeftClick     func()
 	OnToggleStartup func()
-	OnExit          func()
+	// OnToggleRequestLog 是「记录请求到文件」菜单项的回调。
+	// 托盘包不认识文件：打开/关闭文件由 main 包决定，菜单只负责报告点击。
+	OnToggleRequestLog func()
+	OnExit             func()
 }
 
 type Tray struct {
@@ -64,6 +67,21 @@ type Tray struct {
 	mainWindow    *walk.MainWindow
 	actShowLog    *walk.Action
 	actStartup    *walk.Action
+	actRequestLog *walk.Action
+}
+
+// newRequestLogAction 创建「记录请求到文件」菜单项。
+//
+// 文案必须一字不差：用户按这句话找开关。菜单项可勾选，初始为未勾选
+// （开关状态不持久化，每次启动都是关闭状态）。
+func newRequestLogAction(h Handlers) *walk.Action {
+	act := walk.NewAction()
+	act.SetText("记录请求到文件")
+	act.SetCheckable(true)
+	if h.OnToggleRequestLog != nil {
+		act.Triggered().Attach(h.OnToggleRequestLog)
+	}
+	return act
 }
 
 func NewTray(app *walk.Application, h Handlers) (*Tray, error) {
@@ -137,6 +155,11 @@ func NewTray(app *walk.Application, h Handlers) (*Tray, error) {
 	}
 	t.actStartup = actStartup
 
+	// 「记录请求到文件」与其它日志项同组：紧跟「日志启动时显示」，
+	// 位于其后那个分隔线之前。
+	actRequestLog := newRequestLogAction(h)
+	t.actRequestLog = actRequestLog
+
 	// "退出"不设 Checkable：它是一次性动作，不该带勾选框
 	actExit := walk.NewAction()
 	actExit.SetText("退出")
@@ -154,6 +177,9 @@ func NewTray(app *walk.Application, h Handlers) (*Tray, error) {
 		return nil, err
 	}
 	if err := menu.Actions().Add(actStartup); err != nil {
+		return nil, err
+	}
+	if err := menu.Actions().Add(actRequestLog); err != nil {
 		return nil, err
 	}
 	if err := menu.Actions().Add(walk.NewSeparatorAction()); err != nil {
@@ -182,11 +208,18 @@ func (t *Tray) SetTooltip(text string) {
 }
 
 // SyncMenuState 把当前界面状态同步到菜单勾选框。仅设置勾选值，不改菜单结构。
-func (t *Tray) SyncMenuState(showLog, startup bool) {
+//
+// 第三个参数是「记录请求到文件」的开关状态：打开文件失败时它保持 false，
+// 菜单因此回到未勾选，不会出现「勾着但没记录」的错觉。
+func (t *Tray) SyncMenuState(showLog, startup, requestLog bool) {
 	t.actShowLog.SetChecked(showLog)
 	t.actStartup.SetChecked(startup)
+	// 防御性判断：托盘回调一旦触发就可能让整个进程退出，菜单项缺失时
+	// 宁可不同步，也不能因此 panic。
+	if t.actRequestLog != nil {
+		t.actRequestLog.SetChecked(requestLog)
+	}
 }
-
 
 func (t *Tray) Destroy() {
 	t.trayIcon.Dispose()

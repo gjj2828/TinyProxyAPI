@@ -20,6 +20,7 @@ import (
 	"github.com/gjj2828/TinyProxyAPI/limiter"
 	"github.com/gjj2828/TinyProxyAPI/logfile"
 	"github.com/gjj2828/TinyProxyAPI/matcher"
+	"github.com/gjj2828/TinyProxyAPI/requestlog"
 	"github.com/gjj2828/TinyProxyAPI/signal"
 	"github.com/gjj2828/TinyProxyAPI/state"
 	"github.com/gjj2828/TinyProxyAPI/tray"
@@ -43,7 +44,48 @@ var (
 	configPath string
 	st         *state.State
 	statePath  string
+	// rec 是请求日志记录器，常驻在 HTTP handler 外层。
+	// 存成包级变量：托盘菜单的勾选状态同步点分布在多个包级函数里
+	// （toggleLogWindow / activateLogWindow 等），它们需要读开关状态。
+	rec *requestlog.Recorder
 )
+
+// requestLogEnabled 返回请求日志记录器的开启状态。
+//
+// rec 为 nil（记录器尚未创建）时一律视为关闭：菜单初始必须是未勾选状态。
+func requestLogEnabled() bool {
+	if rec == nil {
+		return false
+	}
+	return rec.Enabled()
+}
+
+// toggleRequestLog 切换请求日志开关，返回切换后的实际开启状态。
+//
+// 语义：
+//   - pathErr != nil：默认路径本身就不可用，直接告警并保持关闭；
+//   - 否则尝试切换：打开失败时告警，recorder 保持关闭（rec.Enabled() 为 false），
+//     调用方据此把菜单勾选框回到未勾选。
+//
+// warn 一律由调用方提供日志窗口写入（logWin.AppendText）：这里不能调用 log.*，
+// 那会在日志出口持锁期间自锁。
+func toggleRequestLog(rec *requestlog.Recorder, pathErr error, warn func(error)) bool {
+	if rec == nil {
+		return false
+	}
+	if pathErr != nil {
+		if warn != nil {
+			warn(pathErr)
+		}
+		return rec.Enabled()
+	}
+	if err := rec.SetEnabled(!rec.Enabled()); err != nil {
+		if warn != nil {
+			warn(err)
+		}
+	}
+	return rec.Enabled()
+}
 
 func showError(title string, msg string) {
 	walk.MsgBox(nil, title, msg, walk.MsgBoxIconError)
@@ -124,7 +166,7 @@ func toggleLogWindow() {
 	} else {
 		logWin.Show()
 	}
-	tr.SyncMenuState(logWin.IsVisible(), st.ShowLogOnStartup)
+	tr.SyncMenuState(logWin.IsVisible(), st.ShowLogOnStartup, requestLogEnabled())
 }
 
 // activateLogWindow 将日志窗口显示并激活到前台。
@@ -135,7 +177,7 @@ func toggleLogWindow() {
 func activateLogWindow() {
 	if !logWin.IsVisible() {
 		logWin.Show()
-		tr.SyncMenuState(true, st.ShowLogOnStartup)
+		tr.SyncMenuState(true, st.ShowLogOnStartup, requestLogEnabled())
 		return
 	}
 
@@ -220,6 +262,19 @@ func main() {
 		logWin.Show()
 	}
 
+	// 请求日志记录器：常驻在代理 handler 外层，由托盘菜单开关控制。
+	//
+	// 创建位置固定在日志窗口之后、托盘之前：告警闭包要用 logWin.AppendText，
+	// 托盘回调要闭包捕获 rec。requestlog.New 不会打开文件——文件在用户第一次
+	// 勾选菜单时才打开，打不开就当场告警并保持未勾选。
+	//
+	// 告警一律走日志窗口，绝不走 log 包：log 包在 out.Write 期间持锁，
+	// 在其内部调用 log.* 会自锁死。
+	reqLogPath, reqLogPathErr := requestlog.DefaultPath()
+	rec = requestlog.New(reqLogPath, func(err error) {
+		logWin.AppendText("warn: request log failed: " + err.Error() + "\n")
+	})
+
 	// 日志双出口：窗口 + 按体积轮转的日志文件。
 	//
 	// 装配顺序：先建 sink 并设好窗口上限，再按配置打开日志文件，
@@ -264,14 +319,21 @@ func main() {
 		OnOpenConfig: func() {
 			openConfigFile(configPath)
 		},
-		OnToggleLog:    toggleLogWindow,
-		OnLeftClick:    activateLogWindow,
+		OnToggleLog: toggleLogWindow,
+		OnLeftClick: activateLogWindow,
 		OnToggleStartup: func() {
 			st.ShowLogOnStartup = !st.ShowLogOnStartup
 			if saveErr := state.Save(statePath, st); saveErr != nil {
 				log.Printf("failed to save state: %v", saveErr)
 			}
-			tr.SyncMenuState(logWin.IsVisible(), st.ShowLogOnStartup)
+			tr.SyncMenuState(logWin.IsVisible(), st.ShowLogOnStartup, requestLogEnabled())
+		},
+		// 「记录请求到文件」：开关失败只降级告警，菜单勾选框回到实际状态。
+		OnToggleRequestLog: func() {
+			enabled := toggleRequestLog(rec, reqLogPathErr, func(err error) {
+				logWin.AppendText("warn: request log failed: " + err.Error() + "\n")
+			})
+			tr.SyncMenuState(logWin.IsVisible(), st.ShowLogOnStartup, enabled)
 		},
 		OnExit: func() {
 			if tr != nil {
@@ -279,6 +341,10 @@ func main() {
 			}
 			// 先关日志文件：保证句柄释放、尾部内容落盘，再退出进程。
 			_ = sink.Close()
+			// 请求日志文件同样在退出前关闭，释放句柄并让尾部内容落盘。
+			if rec != nil {
+				_ = rec.Close()
+			}
 			if logWin != nil {
 				logWin.Hide()
 			}
@@ -292,7 +358,7 @@ func main() {
 	tr.SetTooltip("TinyProxyAPI")
 
 	// 建立初始勾选状态（NewTray 拿不到状态值，故在此设定一次）
-	tr.SyncMenuState(logWin.IsVisible(), st.ShowLogOnStartup)
+	tr.SyncMenuState(logWin.IsVisible(), st.ShowLogOnStartup, requestLogEnabled())
 
 	// 关闭按钮会在 tray 包内部隐藏日志窗口（tray 包拦截 Closing 改成 Hide），
 	// main.go 只能通过这个回调感知到。回调触发时窗口已经隐藏，所以按当前可见性
@@ -300,7 +366,7 @@ func main() {
 	// 此时勾选框会保持已勾选，直到下一次菜单交互才刷新（walk 没有最小化事件，
 	// 要即时更新只能加窗口过程钩子或轮询）。
 	logWin.SetOnHidden(func() {
-		tr.SyncMenuState(logWin.IsVisible(), st.ShowLogOnStartup)
+		tr.SyncMenuState(logWin.IsVisible(), st.ShowLogOnStartup, requestLogEnabled())
 	})
 
 	// 启动 HTTP 服务器
@@ -311,13 +377,19 @@ func main() {
 	applyLimits(conf, registry)
 	h := handler.NewProxyHandler(m, registry)
 
+	// 请求日志中间件常驻在代理 handler 外层：它不是在开启时才挂上去，
+	// 而是始终包在外面，由 recorder 的开关决定每个请求是否记录。
+	// applyReload 仍然接收 h（不是 srv）：热重载要更新的是 handler 内部的
+	// matcher，中间隔一层包装不影响它。
+	srv := rec.Middleware(h)
+
 	// 监听地址在启动时确定一次：热重载只改 matcher 与限流上限，不改监听地址。
 	// 这里先把地址取到局部变量，避免 goroutine 再去读全局 conf
 	// （与热重载 goroutine 对全局变量的写入构成数据竞争）。
 	addr := conf.Server.Addr
 	go func() {
 		log.Printf("server listening on %s", addr)
-		if err := http.ListenAndServe(addr, h); err != nil {
+		if err := http.ListenAndServe(addr, srv); err != nil {
 			log.Printf("server error: %v", err)
 		}
 	}()
@@ -421,7 +493,7 @@ const logFileFailureThreshold = 3
 // 死锁红线：Write 内部**禁止调用任何 log.* 函数**。log 包在 out.Write 期间
 // 持有 outMu，同一个 goroutine 二次调用会自锁。失败上报只能直接写窗口控件。
 type logSink struct {
-	mu sync.Mutex
+	mu  sync.Mutex
 	win logWindow
 	// file 是当前打开的日志文件；nil 表示文件日志已关闭（未启用或已放弃）。
 	file logFileWriter
