@@ -98,6 +98,45 @@ func TestMiddlewarePropagatesBodyReadError(t *testing.T) {
 	}
 }
 
+// TestMiddlewareReportsBodyReadError 断言读包中断时向上游错误处理回调上报一次，
+// 同时下游仍收到同一个读取错误与已读到的部分字节。
+func TestMiddlewareReportsBodyReadError(t *testing.T) {
+	dir := t.TempDir()
+	readErr := errors.New("boom")
+	var reported []error
+	rec := New(filepath.Join(dir, "requests.log"), func(err error) {
+		reported = append(reported, err)
+	})
+	if err := rec.SetEnabled(true); err != nil {
+		t.Fatal(err)
+	}
+	defer rec.Close()
+
+	var seenErr error
+	var seenBytes []byte
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenBytes, seenErr = io.ReadAll(r.Body)
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(""))
+	req.Body = &errBody{data: []byte("partial"), err: readErr}
+
+	rec.Middleware(next).ServeHTTP(httptest.NewRecorder(), req)
+
+	if !errors.Is(seenErr, readErr) {
+		t.Errorf("下游应收到同一个读取错误，实际: %v", seenErr)
+	}
+	if string(seenBytes) != "partial" {
+		t.Errorf("下游应收到已读到的部分字节，实际: %q", seenBytes)
+	}
+	if len(reported) != 1 {
+		t.Fatalf("读包错误应上报一次，实际 %d 次", len(reported))
+	}
+	if reported[0] == nil || !strings.Contains(reported[0].Error(), "boom") {
+		t.Errorf("上报错误应包含底层原因 boom，实际: %v", reported[0])
+	}
+}
+
 // TestMiddlewarePropagatesBodyReadErrorThroughIOCopy 断言下游用 io.Copy 读取时，
 // 读包错误同样原样传回，不能被改写成「读到了截断内容」。
 //

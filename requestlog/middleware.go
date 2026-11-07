@@ -7,7 +7,7 @@
 //
 // 关闭态只做一次 atomic.Bool 读就立即放行：不读 Body、不分配缓冲、不写文件。
 //
-// 记录链路的任何失败都只降级告警（经 onError 回调上报），绝不让请求失败。
+// 记录链路的失败都只经 onError 回调降级告警；读包错误仍原样传给下游，不被记录链路改写。
 package requestlog
 
 import (
@@ -32,6 +32,12 @@ func (r *Recorder) Middleware(next http.Handler) http.Handler {
 		body, readErr := readRequestBody(req)
 		// 先替换 Body，再记录：下游无论何时读，拿到的都是原始内容。
 		req.Body = newReplayBody(body, readErr)
+
+		// 读包中断也要上报一次，让日志窗口给出告警。
+		// 此时不持有 r.mu：下游仍会收到同一个读取错误。
+		if readErr != nil {
+			r.reportError(readErr)
+		}
 
 		// 写失败只上报，绝不影响请求本身。
 		if err := r.record(req, body, readErr); err != nil {

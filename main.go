@@ -60,6 +60,17 @@ func requestLogEnabled() bool {
 	return rec.Enabled()
 }
 
+// warnRequestLog 把请求日志错误写入日志窗口。
+//
+// 绝不能调用 log 包：log 的输出在 out.Write 期间持锁，在其内部调用 log.* 会自锁死锁。
+// logWin 尚未创建时静默忽略，避免告警路径自身引发 panic。
+func warnRequestLog(err error) {
+	if logWin == nil || err == nil {
+		return
+	}
+	logWin.AppendText("warn: 请求日志失败: " + err.Error() + "\n")
+}
+
 // toggleRequestLog 切换请求日志开关，返回切换后的实际开启状态。
 //
 // 语义：
@@ -271,9 +282,7 @@ func main() {
 	// 告警一律走日志窗口，绝不走 log 包：log 包在 out.Write 期间持锁，
 	// 在其内部调用 log.* 会自锁死。
 	reqLogPath, reqLogPathErr := requestlog.DefaultPath()
-	rec = requestlog.New(reqLogPath, func(err error) {
-		logWin.AppendText("warn: request log failed: " + err.Error() + "\n")
-	})
+	rec = requestlog.New(reqLogPath, warnRequestLog)
 
 	// 日志双出口：窗口 + 按体积轮转的日志文件。
 	//
@@ -330,9 +339,7 @@ func main() {
 		},
 		// 「记录请求到文件」：开关失败只降级告警，菜单勾选框回到实际状态。
 		OnToggleRequestLog: func() {
-			enabled := toggleRequestLog(rec, reqLogPathErr, func(err error) {
-				logWin.AppendText("warn: request log failed: " + err.Error() + "\n")
-			})
+			enabled := toggleRequestLog(rec, reqLogPathErr, warnRequestLog)
 			tr.SyncMenuState(logWin.IsVisible(), st.ShowLogOnStartup, enabled)
 		},
 		OnExit: func() {
