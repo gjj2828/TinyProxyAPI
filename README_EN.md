@@ -22,6 +22,7 @@ Different API proxy providers offer different model routing options at different
 - **Auto-Initialization** - Automatically creates a default `config.toml` if missing and opens it in your editor
 - **System Tray** - On Windows, hides the console window and manages the program via tray icon (show/hide log window, open config file, exit)
 - **Log Window** - View program runtime logs, with optional auto-show on startup
+- **Request Debug Log** - Optionally enabled from the tray menu; appends every incoming client request (headers + raw body) to a separate file, off by default and never remembered across restarts
 
 > **Five endpoints are supported**: `/v1/responses`, `/v1/responses/input_tokens` (OpenAI Responses API, used by Codex), `/v1/chat/completions` (OpenAI Chat Completions API), and `/v1/messages`, `/v1/messages/count_tokens` (Anthropic Messages API). Requests are forwarded unchanged to the same upstream endpoint, with only Host and auth headers replaced (Anthropic uses `x-api-key` automatically).
 
@@ -120,6 +121,20 @@ keep_files = 3
 - **Graceful degradation**: if writing the log file fails (disk full, unwritable directory, ...), the program keeps **retrying**; only after **3 consecutive failures** does it fall back to window-only logging, and the proxy keeps running normally.
 - **A failed rotation does not degrade anything**: when the rotation itself fails (for example the backup file is held open by another program), the current log entry has **already been written** to the current file, so file logging keeps working and only a warning is added to the window.
 
+### Request Debug Log (Record Requests to File)
+
+When you need to find out what a client actually sent, check the "记录请求到文件" item in the tray icon's right-click menu (it sits below "日志启动时显示" and above "退出").
+
+- **Off by default, and the state is not remembered**: the program always starts with recording off; the toggle lives in the process only — it is not written to `state.json`, and there is no matching `config.toml` option.
+- **Every incoming request is recorded**: **all** HTTP requests received by TinyProxyAPI are recorded — including `GET /v1/models`, unknown paths (404), authentication failures (401), malformed request bodies (400) and normal forwards; it makes no difference whether the request was forwarded successfully.
+- **What is recorded**: the request method / path / HTTP version, **all request headers** and the **complete raw request body**. Sensitive fields such as `Authorization`, Cookie and `x-api-key` are kept **verbatim, without redaction**; the body is **not JSON-formatted, not truncated and has no size limit**, so it matches the bytes the client sent.
+- **File location**: `~/.tinyproxyapi/logs/requests.log` (following the existing directory rules of the `TINYPROXYAPI_HOME` environment variable).
+- **Always appended**: the file is only appended to — it is **never rotated**, produces no backups and is never cleaned up automatically; after a restart, recording continues by appending to the existing content.
+- **Turning it off stops it immediately**: unchecking the item stops recording at once and releases the file handle. To clean up old records, uncheck the item first and then delete `requests.log` manually.
+- **Failures never break forwarding**: if the file cannot be opened, a write fails, or reading the request body is interrupted, a warning is shown in the log window and proxying continues as usual; if the file cannot be opened, the menu automatically returns to unchecked.
+
+> ⚠️ **Sensitive file**: the recording contains complete API keys, cookies and request contents. Treat it as a sensitive file — do not share it casually and do not commit it to the repository.
+
 ### Running
 
 ```powershell
@@ -216,6 +231,7 @@ After startup, an icon appears in the system tray. Right-click menu provides:
 |-----------|----------|
 | Show Log | Check to show the log viewer window |
 | Show log on startup | Check to auto-show log window on next startup |
+| 记录请求到文件 | Check to append received client requests to `requests.log` (off by default, state not remembered) |
 | Open Config File | Opens `config.toml` using the associated system editor (fallback to Notepad) |
 | Exit | Close the program |
 
