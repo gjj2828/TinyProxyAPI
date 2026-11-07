@@ -98,6 +98,39 @@ func TestMiddlewarePropagatesBodyReadError(t *testing.T) {
 	}
 }
 
+// TestMiddlewarePropagatesBodyReadErrorThroughIOCopy 断言下游用 io.Copy 读取时，
+// 读包错误同样原样传回，不能被改写成「读到了截断内容」。
+//
+// 这条路径与 io.ReadAll 不同：io.Copy 会优先使用源的 io.WriterTo 实现，
+// 回放体不能借道 bytes.Reader 的 WriteTo 绕过待回放的错误。
+func TestMiddlewarePropagatesBodyReadErrorThroughIOCopy(t *testing.T) {
+	dir := t.TempDir()
+	rec := New(filepath.Join(dir, "requests.log"), nil)
+	if err := rec.SetEnabled(true); err != nil {
+		t.Fatal(err)
+	}
+	defer rec.Close()
+
+	readErr := errors.New("boom")
+	var seenErr error
+	var seenN int64
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenN, seenErr = io.Copy(io.Discard, r.Body)
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(""))
+	req.Body = &errBody{data: []byte("partial"), err: readErr}
+
+	rec.Middleware(next).ServeHTTP(httptest.NewRecorder(), req)
+
+	if !errors.Is(seenErr, readErr) {
+		t.Errorf("下游用 io.Copy 读取时应收到同一个读取错误，实际: %v", seenErr)
+	}
+	if seenN != int64(len("partial")) {
+		t.Errorf("io.Copy 拷贝到的字节数应为 %d，实际 %d", len("partial"), seenN)
+	}
+}
+
 // TestMiddlewareRecordsUnknownPath 断言未知路径也会被记录（Review Focus 7）。
 func TestMiddlewareRecordsUnknownPath(t *testing.T) {
 	dir := t.TempDir()

@@ -55,8 +55,13 @@ func readRequestBody(req *http.Request) ([]byte, error) {
 }
 
 // replayBody 是可重复读取的请求体：内含已读到的字节与一个待回放的读取错误。
+//
+// bytes.Reader 以**命名字段**保存而非内嵌：内嵌会把它的 WriteTo（io.WriterTo）提升到
+// *replayBody，io.Copy 于是走 WriteTo 快路径、绕过待回放的读取错误，把「读包中断」
+// 改写成「读到了截断内容」。命名字段只暴露 Read/Close，两条读取路径的语义一致。
 type replayBody struct {
-	*bytes.Reader
+	// reader 保存已读到的字节。
+	reader *bytes.Reader
 	// pendingErr 是原始读取失败时的错误，读完字节后回放一次。
 	pendingErr error
 }
@@ -64,7 +69,7 @@ type replayBody struct {
 // newReplayBody 用已读到的字节与读取错误构造回放体。
 func newReplayBody(body []byte, readErr error) *replayBody {
 	return &replayBody{
-		Reader:     bytes.NewReader(body),
+		reader:     bytes.NewReader(body),
 		pendingErr: readErr,
 	}
 }
@@ -72,8 +77,8 @@ func newReplayBody(body []byte, readErr error) *replayBody {
 // Read 先返回已读到的字节；字节读完后，若存在待回放错误则返回该错误一次，
 // 之后返回 io.EOF。
 func (b *replayBody) Read(p []byte) (int, error) {
-	if b.Reader.Len() > 0 {
-		return b.Reader.Read(p)
+	if b.reader.Len() > 0 {
+		return b.reader.Read(p)
 	}
 	if b.pendingErr != nil {
 		err := b.pendingErr
