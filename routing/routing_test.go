@@ -115,6 +115,23 @@ func TestRegistryDefaultSourceDoesNotCreateState(t *testing.T) {
 	}
 }
 
+// TestRegistryEmptyListReturnsFalse 验证空候选列表时 Next 返回 ("", false)，
+// 且不在注册表内创建任何轮询状态。
+func TestRegistryEmptyListReturnsFalse(t *testing.T) {
+	r := NewRegistry()
+	key := Key{Protocol: "openai", Source: SourceGeneric, Model: "m"}
+	got, ok := r.Next(key, 1, []string{})
+	if ok {
+		t.Fatalf("Next ok = true, want false（空候选列表）")
+	}
+	if got != "" {
+		t.Fatalf("Next = %q, want 空字符串", got)
+	}
+	if len(r.states) != 0 {
+		t.Fatalf("len(r.states) = %d, want 0", len(r.states))
+	}
+}
+
 // TestRegistryRevisionPreservesPositionWhenListUnchanged 验证 revision 增加但列表
 // 相同时保留轮询位置。
 func TestRegistryRevisionPreservesPositionWhenListUnchanged(t *testing.T) {

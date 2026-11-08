@@ -206,7 +206,7 @@ func TestMatcherMatchReturnsProtocolSource(t *testing.T) {
 func TestMatcherMatchReturnsDefaultSource(t *testing.T) {
 	cfg := &config.Config{
 		Revision: 5,
-		Default: config.DefaultConfig{Platform: "p1"},
+		Default:  config.DefaultConfig{Platform: "p1"},
 	}
 	m := NewMatcher(cfg)
 

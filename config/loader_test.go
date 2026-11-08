@@ -240,9 +240,9 @@ func TestLoadConfig_ProtocolModelPlatformLists(t *testing.T) {
 // 且协议子表的错误前缀是 [models.<protocol>]。
 func TestLoadConfig_EmptyModelPlatformListFails(t *testing.T) {
 	cases := []struct {
-		name        string
-		content     string
-		wantInErr   string
+		name      string
+		content   string
+		wantInErr string
 	}{
 		{
 			name: "generic",
@@ -337,6 +337,35 @@ func TestLoadConfig_InvalidModelPlatformListElementFails(t *testing.T) {
 		}
 		if !strings.Contains(err.Error(), "platform id string") {
 			t.Errorf("错误应包含 platform id string，实际 %v", err)
+		}
+	}
+}
+
+// TestLoadConfig_WrongTypeModelScalarFails 验证顶层 [models] 条目值为不受支持的
+// 标量类型（如整数）时加载失败，且错误指向该条目及其类型。
+func TestLoadConfig_WrongTypeModelScalarFails(t *testing.T) {
+	content := `
+[models]
+"m" = 42
+`
+	tmpfile, err := os.CreateTemp("", "config-*.toml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(tmpfile.Name())
+	if _, err := tmpfile.WriteString(content); err != nil {
+		t.Fatal(err)
+	}
+	tmpfile.Close()
+
+	if _, err := LoadConfig(tmpfile.Name()); err == nil {
+		t.Fatal("不受支持的标量类型应报错")
+	} else {
+		if !strings.Contains(err.Error(), `[models] entry "m"`) {
+			t.Errorf("错误应包含 [models] entry \"m\"，实际 %v", err)
+		}
+		if !strings.Contains(err.Error(), "unsupported value type") {
+			t.Errorf("错误应包含 unsupported value type，实际 %v", err)
 		}
 	}
 }
