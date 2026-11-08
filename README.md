@@ -83,6 +83,7 @@ platform = "openai"
 - **RPM 在选中的 platform 上排队**：平台限流只作用于本次轮询选中的 platform——额度耗尽时请求在代理内部排队等待，不跳过该平台改投下一个。
 - **每个轮询 platform 应代表独立上游账号／配额**：多个 platform ID 指向同一个上游 API Key 时不会共享本地限流桶（每个 ID 各有一份桶），请确保轮询数组里的每个 platform 对应一个独立的账号／配额。
 - **失败日志**：所有非 2xx 响应（含上游 4xx/5xx、本地 401/404/400）都会在普通运行日志中记录协议、模型、platform 与状态码；成功请求不记录。该失败日志与「记录请求到文件」功能相互独立，不复制请求正文。RPM 限流器内部错误返回 503；客户端在等待期间取消时不写任何 HTTP 响应。
+- **`GET /v1/models` 的 `owned_by`**：多平台模型的 `owned_by` 返回按配置顺序逗号连接的全部候选 platform ID（如 `agnes,agnes-01,agnes-02`）；单平台模型不变。
 
 > ⚠️ **TOML 坑**：`allowed_keys` 是顶层 key，必须放在**所有 `[table]` 之前**。
 > 如果写在 `[default]` 之后，它会被归入 `[default]` 表，但由于 `DefaultConfig` 结构体没有 `AllowedKeys` 字段，这个值会被**静默忽略**，导致所有客户端 key 都被白名单拒绝、代理返回 401 `invalid api key`。
