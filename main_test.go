@@ -10,7 +10,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -18,6 +20,7 @@ import (
 	"github.com/gjj2828/TinyProxyAPI/handler"
 	"github.com/gjj2828/TinyProxyAPI/limiter"
 	"github.com/gjj2828/TinyProxyAPI/matcher"
+	"github.com/gjj2828/TinyProxyAPI/routing"
 )
 
 // 端到端：模拟用户实际场景——
@@ -37,10 +40,10 @@ func TestHotReload_TakesEffectImmediately(t *testing.T) {
 		Platforms: map[string]config.Platform{
 			"p": {BaseURL: "http://127.0.0.1:1", APIKey: "sk-x"}, // 故意不可达
 		},
-		Models: map[string]string{"m1": "p"},
+		Models: map[string][]string{"m1": {"p"}},
 	}
 
-	h := handler.NewProxyHandler(matcher.NewMatcher(cfg1), nil)
+	h := handler.NewProxyHandler(matcher.NewMatcher(cfg1), nil, nil)
 
 	ts := httptest.NewServer(h)
 	defer ts.Close()
@@ -226,7 +229,7 @@ func TestApplyReload_KeepsWindowHistoryAcrossReload(t *testing.T) {
 	// 200ms 窗口要求 Acquire 与 Stats 之间不发生超过 200ms 的停顿，
 	// 在负载高的机器上会偶发失败。窗口只影响统计口径，不影响被验证的语义。
 	reg := limiter.NewRegistry(2 * time.Second)
-	h := handler.NewProxyHandler(matcher.NewMatcher(cfg), reg)
+	h := handler.NewProxyHandler(matcher.NewMatcher(cfg), reg, nil)
 	applyLimits(cfg, reg)
 	if _, err := reg.Acquire(context.Background(), "p", 1); err != nil {
 		t.Fatal(err)
@@ -315,4 +318,241 @@ func skipSourceDir(name string) bool {
 		return true
 	}
 	return strings.HasPrefix(name, ".")
+}
+
+// rrRecorder 线程安全地记录每个上游收到的请求（按名称）。
+type rrRecorder struct {
+	mu   sync.Mutex
+	hits []string
+}
+
+func (r *rrRecorder) record(name string) {
+	r.mu.Lock()
+	r.hits = append(r.hits, name)
+	r.mu.Unlock()
+}
+
+// snapshot 返回当前命中序列的副本。
+func (r *rrRecorder) snapshot() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]string, len(r.hits))
+	copy(out, r.hits)
+	return out
+}
+
+// newRRUpstream 启动一个记录命中的本地上游。
+func newRRUpstream(t *testing.T, name string, rec *rrRecorder) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rec.record(name)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// rrPost 向 handler 发一个带合法凭证的 POST 请求，返回状态码。
+func rrPost(t *testing.T, h *handler.ProxyHandler, path, model string) int {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, path, bytes.NewBufferString(`{"model":"`+model+`"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer client-key")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	return w.Code
+}
+
+// TestHotReloadRoundRobinKeepsPositionWhenListUnchanged 验证同一 handler 先请求命中 A，
+// 再 Update 同列表 matcher 后下一请求命中 B：两份配置分别使用 revision 1 与 2，
+// 列表未变时轮询位置跨热重载保留。
+func TestHotReloadRoundRobinKeepsPositionWhenListUnchanged(t *testing.T) {
+	rec := &rrRecorder{}
+	a := newRRUpstream(t, "A", rec)
+	b := newRRUpstream(t, "B", rec)
+	platforms := map[string]config.Platform{
+		"a": {BaseURL: a.URL, APIKey: "sk-a"},
+		"b": {BaseURL: b.URL, APIKey: "sk-b"},
+	}
+	cfg1 := &config.Config{
+		AllowedKeys: []string{"client-key"},
+		Platforms:   platforms,
+		Models:      map[string][]string{"m": {"a", "b"}},
+		Revision:    1,
+	}
+	rot := routing.NewRegistry()
+	h := handler.NewProxyHandler(matcher.NewMatcher(cfg1), nil, rot)
+
+	if code := rrPost(t, h, "/v1/chat/completions", "m"); code != http.StatusOK {
+		t.Fatalf("期望 200，实际 %d", code)
+	}
+	// 热重载：候选列表不变，修订号推进到 2
+	cfg2 := &config.Config{
+		AllowedKeys: cfg1.AllowedKeys,
+		Platforms:   platforms,
+		Models:      map[string][]string{"m": {"a", "b"}},
+		Revision:    2,
+	}
+	h.Update(matcher.NewMatcher(cfg2))
+	if code := rrPost(t, h, "/v1/chat/completions", "m"); code != http.StatusOK {
+		t.Fatalf("期望 200，实际 %d", code)
+	}
+
+	if got := rec.snapshot(); !slices.Equal(got, []string{"A", "B"}) {
+		t.Errorf("同列表热重载后轮询位置应保留，下一请求命中 B，实际 %v", got)
+	}
+}
+
+// TestHotReloadRoundRobinResetsWhenListChanges 验证 Update 为新列表 ["X","Y"] 后，
+// 下一请求命中 X（列表变化重置到第一个元素）。
+func TestHotReloadRoundRobinResetsWhenListChanges(t *testing.T) {
+	rec := &rrRecorder{}
+	a := newRRUpstream(t, "A", rec)
+	b := newRRUpstream(t, "B", rec)
+	x := newRRUpstream(t, "X", rec)
+	y := newRRUpstream(t, "Y", rec)
+	cfg1 := &config.Config{
+		AllowedKeys: []string{"client-key"},
+		Platforms: map[string]config.Platform{
+			"a": {BaseURL: a.URL, APIKey: "sk-a"},
+			"b": {BaseURL: b.URL, APIKey: "sk-b"},
+		},
+		Models:   map[string][]string{"m": {"a", "b"}},
+		Revision: 1,
+	}
+	rot := routing.NewRegistry()
+	h := handler.NewProxyHandler(matcher.NewMatcher(cfg1), nil, rot)
+
+	if code := rrPost(t, h, "/v1/chat/completions", "m"); code != http.StatusOK {
+		t.Fatalf("期望 200，实际 %d", code)
+	}
+	// 热重载：候选列表换成 [x, y]，修订号推进到 2
+	cfg2 := &config.Config{
+		AllowedKeys: cfg1.AllowedKeys,
+		Platforms: map[string]config.Platform{
+			"x": {BaseURL: x.URL, APIKey: "sk-x"},
+			"y": {BaseURL: y.URL, APIKey: "sk-y"},
+		},
+		Models:   map[string][]string{"m": {"x", "y"}},
+		Revision: 2,
+	}
+	h.Update(matcher.NewMatcher(cfg2))
+	if code := rrPost(t, h, "/v1/chat/completions", "m"); code != http.StatusOK {
+		t.Fatalf("期望 200，实际 %d", code)
+	}
+
+	if got := rec.snapshot(); !slices.Equal(got, []string{"A", "X"}) {
+		t.Errorf("列表变化后下一请求应命中新列表第一个 X，实际 %v", got)
+	}
+}
+
+// TestHotReloadRoundRobinRestoresGenericPosition 验证通用 [A,B] 已被 OpenAI 专用
+// [C,D] 覆盖时，专用请求命中 C；删除专用映射后，通用请求恢复命中 B，而不是 A。
+func TestHotReloadRoundRobinRestoresGenericPosition(t *testing.T) {
+	rec := &rrRecorder{}
+	a := newRRUpstream(t, "A", rec)
+	b := newRRUpstream(t, "B", rec)
+	c := newRRUpstream(t, "C", rec)
+	d := newRRUpstream(t, "D", rec)
+	platforms := map[string]config.Platform{
+		"a": {BaseURL: a.URL, APIKey: "sk-a"},
+		"b": {BaseURL: b.URL, APIKey: "sk-b"},
+		"c": {BaseURL: c.URL, APIKey: "sk-c"},
+		"d": {BaseURL: d.URL, APIKey: "sk-d"},
+	}
+	cfg1 := &config.Config{
+		AllowedKeys: []string{"client-key"},
+		Platforms:   platforms,
+		Models:      map[string][]string{"m": {"a", "b"}},
+		ModelsByProtocol: map[string]map[string][]string{
+			"openai": {"m": {"c", "d"}},
+		},
+		Revision: 1,
+	}
+	rot := routing.NewRegistry()
+	h := handler.NewProxyHandler(matcher.NewMatcher(cfg1), nil, rot)
+
+	// 通用请求（responses 协议无专用映射）命中 A，通用轮询位置推进到 B
+	if code := rrPost(t, h, "/v1/responses", "m"); code != http.StatusOK {
+		t.Fatalf("期望 200，实际 %d", code)
+	}
+	// 专用请求（openai 协议）命中 C
+	if code := rrPost(t, h, "/v1/chat/completions", "m"); code != http.StatusOK {
+		t.Fatalf("期望 200，实际 %d", code)
+	}
+	// 热重载：删除 OpenAI 专用映射，通用列表不变，修订号推进到 2
+	cfg2 := &config.Config{
+		AllowedKeys: cfg1.AllowedKeys,
+		Platforms:   platforms,
+		Models:      map[string][]string{"m": {"a", "b"}},
+		Revision:    2,
+	}
+	h.Update(matcher.NewMatcher(cfg2))
+	if code := rrPost(t, h, "/v1/responses", "m"); code != http.StatusOK {
+		t.Fatalf("期望 200，实际 %d", code)
+	}
+
+	// 通用轮询恢复在 B（专用映射不影响通用键的位置）
+	if got := rec.snapshot(); !slices.Equal(got, []string{"A", "C", "B"}) {
+		t.Errorf("删除专用映射后通用请求应恢复命中 B，实际 %v", got)
+	}
+}
+
+// TestHotReloadRoundRobinIgnoresStaleInFlightRequest 验证旧 revision 的迟到在途请求
+// 不污染新状态：revision 1 的候选列表为 [p,q]，重载后 revision 2 的列表变为 [x,y]；
+// 在 revision 2 的请求已命中 X 后，模拟 revision 1 的旧 route 调用共享 rotator——
+// 旧调用返回旧列表首项且不得推进 revision 2，随后 revision 2 的下一请求命中 Y。
+func TestHotReloadRoundRobinIgnoresStaleInFlightRequest(t *testing.T) {
+	rec := &rrRecorder{}
+	x := newRRUpstream(t, "X", rec)
+	y := newRRUpstream(t, "Y", rec)
+	// revision 1 的配置：候选 [p,q]（平台存在但本测试不实际请求它们）
+	cfg1 := &config.Config{
+		AllowedKeys: []string{"client-key"},
+		Platforms: map[string]config.Platform{
+			"p": {BaseURL: "http://p.example.com", APIKey: "sk-p"},
+			"q": {BaseURL: "http://q.example.com", APIKey: "sk-q"},
+		},
+		Models:   map[string][]string{"m": {"p", "q"}},
+		Revision: 1,
+	}
+	rot := routing.NewRegistry()
+	h := handler.NewProxyHandler(matcher.NewMatcher(cfg1), nil, rot)
+
+	// 热重载：候选列表换成 [x,y]，修订号推进到 2
+	cfg2 := &config.Config{
+		AllowedKeys: cfg1.AllowedKeys,
+		Platforms: map[string]config.Platform{
+			"x": {BaseURL: x.URL, APIKey: "sk-x"},
+			"y": {BaseURL: y.URL, APIKey: "sk-y"},
+		},
+		Models:   map[string][]string{"m": {"x", "y"}},
+		Revision: 2,
+	}
+	h.Update(matcher.NewMatcher(cfg2))
+
+	// revision 2 的第一个请求命中 X，轮询位置推进到 Y
+	if code := rrPost(t, h, "/v1/chat/completions", "m"); code != http.StatusOK {
+		t.Fatalf("期望 200，实际 %d", code)
+	}
+
+	// 模拟 revision 1 的旧 route 迟到：它拿的是旧列表 [p,q]，调用共享 rotator
+	// 必须返回旧列表首项 p，且不得改写 revision 2 的状态
+	key := routing.Key{Protocol: "openai", Source: routing.SourceGeneric, Model: "m"}
+	stale, ok := rot.Next(key, 1, []string{"p", "q"})
+	if !ok {
+		t.Fatal("旧调用 ok = false, want true")
+	}
+	if stale != "p" {
+		t.Errorf("旧 revision 调用应返回旧列表首项 p，实际 %q", stale)
+	}
+
+	// revision 2 的下一请求命中 Y：未受旧调用影响
+	if code := rrPost(t, h, "/v1/chat/completions", "m"); code != http.StatusOK {
+		t.Fatalf("期望 200，实际 %d", code)
+	}
+	if got := rec.snapshot(); !slices.Equal(got, []string{"X", "Y"}) {
+		t.Errorf("旧调用不得推进 revision 2 状态，下一请求应命中 Y，实际 %v", got)
+	}
 }

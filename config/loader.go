@@ -27,11 +27,16 @@ type Config struct {
 	Platforms   map[string]Platform
 	// Log 是 [log] 段的解析结果，整段缺省时为默认值。
 	Log LogConfig
-	// Models 是协议无关的默认映射：model -> platform。
-	Models map[string]string
-	// ModelsByProtocol 是按协议覆盖的映射：protocol -> model -> platform。
+	// Models 是协议无关的默认映射：model -> 平台候选列表（轮询顺序即列表顺序）。
+	// 单值字符串写法在解析时归一化为单元素列表，向后兼容。
+	Models map[string][]string
+	// ModelsByProtocol 是按协议覆盖的映射：protocol -> model -> 平台候选列表。
 	// 通过 [models.<protocol>] 段落配置，优先级高于 Models。
-	ModelsByProtocol map[string]map[string]string
+	ModelsByProtocol map[string]map[string][]string
+	// Revision 是配置修订号：不从 TOML 读取，由 main 赋值
+	// （初始加载为 1，每次热重载成功递增），随 matcher 的配置快照流转，
+	// 轮询注册表用它识别旧 revision 的迟到在途请求。
+	Revision uint64
 }
 
 type ServerConfig struct {
@@ -102,8 +107,8 @@ func LoadConfig(path string) (*Config, error) {
 		Default:          raw.Default,
 		AllowedKeys:      raw.AllowedKeys,
 		Platforms:        raw.Platforms,
-		Models:           make(map[string]string),
-		ModelsByProtocol: make(map[string]map[string]string),
+		Models:           make(map[string][]string),
+		ModelsByProtocol: make(map[string]map[string][]string),
 	}
 
 	// [log] 段整体缺省不算错误，走默认值；显式写的值覆盖默认值。
@@ -151,25 +156,63 @@ func LoadConfig(path string) (*Config, error) {
 	}
 
 	for key, val := range raw.Models {
-		switch v := val.(type) {
-		case string:
-			// 扁平写法：[models] 下的 "model" = "platform"
-			cfg.Models[key] = v
-		case map[string]any:
-			// 协议覆盖写法：[models.<protocol>] 下的 "model" = "platform"
-			inner := make(map[string]string, len(v))
-			for model, platform := range v {
-				s, ok := platform.(string)
-				if !ok {
-					return nil, fmt.Errorf("config: [models.%s].%s must be a platform id string", key, model)
+		if sub, ok := val.(map[string]any); ok {
+			// 协议覆盖写法：[models.<protocol>] 下的 "model" = platform id 或候选列表
+			scope := "models." + key
+			inner := make(map[string][]string, len(sub))
+			for model, platform := range sub {
+				ids, err := parsePlatformIDs(scope, model, platform)
+				if err != nil {
+					return nil, err
 				}
-				inner[model] = s
+				inner[model] = ids
 			}
 			cfg.ModelsByProtocol[key] = inner
-		default:
-			return nil, fmt.Errorf("config: invalid [models] entry %q", key)
+			continue
 		}
+		// 通用映射：[models] 下的 "model" = platform id 或候选列表
+		ids, err := parsePlatformIDs("models", key, val)
+		if err != nil {
+			return nil, err
+		}
+		cfg.Models[key] = ids
 	}
 
 	return cfg, nil
+}
+
+// parsePlatformIDs 把 [models] 映射里的平台值归一化成候选列表。
+// 接受 string（单值兼容写法）、[]any（TOML 数组解析结果）与 []string（程序化输入）；
+// 字符串保持现有兼容行为，数组必须非空且元素为非空字符串。
+// 错误文本固定包含 scope、model 与具体原因；通用映射 scope 为 models，
+// 协议映射 scope 为 models.<protocol>。
+func parsePlatformIDs(scope, model string, value any) ([]string, error) {
+	var raw []string
+	switch v := value.(type) {
+	case string:
+		// 单值兼容写法：等价于单元素候选列表
+		raw = []string{v}
+	case []string:
+		raw = v
+	case []any:
+		raw = make([]string, len(v))
+		for i, el := range v {
+			s, ok := el.(string)
+			if !ok {
+				return nil, fmt.Errorf("config: [%s].%s expects a platform id string, got %T", scope, model, el)
+			}
+			raw[i] = s
+		}
+	default:
+		return nil, fmt.Errorf("config: invalid [%s] entry %q: unsupported value type %T", scope, model, value)
+	}
+	if len(raw) == 0 {
+		return nil, fmt.Errorf("config: [%s].%s must be a non-empty array of platform ids", scope, model)
+	}
+	for _, id := range raw {
+		if id == "" {
+			return nil, fmt.Errorf("config: [%s].%s platform id must not be empty", scope, model)
+		}
+	}
+	return raw, nil
 }

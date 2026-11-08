@@ -16,6 +16,7 @@ import (
 
 	"github.com/gjj2828/TinyProxyAPI/limiter"
 	"github.com/gjj2828/TinyProxyAPI/matcher"
+	"github.com/gjj2828/TinyProxyAPI/routing"
 )
 
 // 上游协议种类。取值同时是 config.toml 中 [models.<协议>] 的段名，
@@ -40,22 +41,46 @@ var endpointProtocol = map[string]string{
 	"/v1/messages/count_tokens":   protocolAnthropic, // Messages 系列的 token 计数
 }
 
+// rateLimiter 是 handler 对平台级限流器需要的最小能力集合：申请槽位 + 观察配额。
+// *limiter.Registry 天然满足它；测试可以替换为假实现（假实现同样提供 Stats）。
+type rateLimiter interface {
+	Acquire(ctx context.Context, platformID string, rpm int) (limiter.Result, error)
+	Stats(platformID string) (int, int)
+}
+
 // ProxyHandler 是 HTTP server 持有的单例 handler。
 // matcher 通过 atomic.Pointer 持有，支持运行时原子替换（热重载）。
 // limiters 是平台级限流器注册表，为 nil 时完全不限流。
+// rotator 是跨热重载存活的轮询注册表：轮询位置保存在它里面，
+// 只由构造函数创建（外部传入或内部新建），Update 绝不替换它。
 type ProxyHandler struct {
 	matcher  atomic.Pointer[matcher.Matcher]
-	limiters *limiter.Registry
+	limiters rateLimiter
+	rotator  *routing.Registry
 }
 
-// NewProxyHandler 创建 handler。registry 为 nil 时不做任何限流。
-func NewProxyHandler(m *matcher.Matcher, registry *limiter.Registry) *ProxyHandler {
-	h := &ProxyHandler{limiters: registry}
+// NewProxyHandler 创建 handler。registry 为 nil 时不做任何限流；
+// rotator 为 nil 时内部创建一个新的轮询注册表。
+//
+// registry 必须显式判 nil：把 typed-nil 的 *limiter.Registry 直接装入
+// 接口会得到一个装着 nil 指针的非 nil 接口，h.limiters == nil 恒为 false，
+// 且对其中方法调用会 panic。只有非 nil 指针才赋给接口。
+func NewProxyHandler(m *matcher.Matcher, registry *limiter.Registry, rotator *routing.Registry) *ProxyHandler {
+	h := &ProxyHandler{}
+	if registry != nil {
+		h.limiters = registry
+	}
+	if rotator == nil {
+		rotator = routing.NewRegistry()
+	}
+	h.rotator = rotator
 	h.matcher.Store(m)
 	return h
 }
 
 // Update 原子替换当前 matcher，用于配置热重载。
+// 只替换 matcher：rotator 与 limiters 跨热重载存活，
+// 轮询位置与限流窗口历史不因重载清零。
 func (h *ProxyHandler) Update(m *matcher.Matcher) {
 	h.matcher.Store(m)
 }
@@ -111,30 +136,27 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// 恢复 body 给后续 ReverseProxy 使用
 	r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
 
-	// 匹配平台 —— 每次请求取最新 matcher，按 (协议, 模型) 路由
+	// 解析候选列表 —— 每次请求取最新 matcher，按 (协议, 模型) 得到候选列表、
+	// 来源与配置修订号。这一步只解析，不校验候选平台是否存在。
 	m := h.currentMatcher()
-	platform, err := m.Match(protocol, reqBody.Model)
+	route, err := m.Match(protocol, reqBody.Model)
 	if err != nil {
+		// 模型既无映射也无默认平台：本地 404（Match 现在只返回这一种错误，
+		// 不需要再按错误类型分支）。
+		// 此 404 发生在鉴权之前：目标都解析不出的请求无需先过白名单。
 		w.WriteHeader(http.StatusNotFound)
-		var msg string
-		switch {
-		case errors.Is(err, matcher.ErrModelNotConfigured):
-			msg = "model not configured: " + reqBody.Model + " (add it to [models] or set [default].platform)"
-		case errors.Is(err, matcher.ErrPlatformNotFound):
-			msg = "default platform not found in [platforms]: " + m.GetDefaultPlatform()
-		default:
-			msg = "model not found: " + reqBody.Model
-		}
 		json.NewEncoder(w).Encode(map[string]interface{}{
 			"error": map[string]string{
-				"message": msg,
+				"message": "model not configured: " + reqBody.Model + " (add it to [models] or set [default].platform)",
 				"type":    "invalid_request_error",
 			},
 		})
 		return
 	}
 
-	// API Key 验证（兼容 OpenAI 的 Authorization: Bearer 与 Anthropic 的 x-api-key）
+	// API Key 验证（兼容 OpenAI 的 Authorization: Bearer 与 Anthropic 的 x-api-key）。
+	// 鉴权必须先于轮询选择：未通过白名单的请求不得推进轮询位置，
+	// 也不得申请限流槽位——否则一批 401 就能把轮询状态推走。
 	authKey := clientAPIKey(r)
 	if authKey == "" {
 		writeAuthError(w, "missing api key")
@@ -145,8 +167,47 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// 轮询选择本次请求的平台：注册表按候选列表顺序严格轮询并记住位置。
+	// 键是 (协议, 来源, 模型) 三元组，revision 取自 matcher 的配置快照：
+	// 旧 revision 的迟到在途请求只会取回自己旧列表的第一个元素，
+	// 绝不改写当前状态（见 routing.Registry.Next 文档），
+	// 否则新 revision 已推进的位置会被打回旧列表，造成重复或跳号。
+	platformID, ok := h.rotator.Next(routing.Key{
+		Protocol: protocol,
+		Source:   route.Source,
+		Model:    reqBody.Model,
+	}, route.Revision, route.PlatformIDs)
+	if !ok {
+		// 空候选列表不可达（配置解析保证列表非空，无映射时必有默认平台兜底），
+		// 404 纯属防御。
+		w.WriteHeader(http.StatusNotFound)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"error": map[string]string{
+				"message": "model not configured: " + reqBody.Model + " (add it to [models] or set [default].platform)",
+				"type":    "invalid_request_error",
+			},
+		})
+		return
+	}
+
+	// 查平台配置：候选通过鉴权后才查配置；未知 platform 本地 404，
+	// 不访问上游、不申请 RPM 槽位，错误体包含实际的 platform ID。
+	platform, ok := m.Platform(platformID)
+	if !ok {
+		w.WriteHeader(http.StatusNotFound)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"error": map[string]string{
+				"message": "platform not found in [platforms]: " + platformID,
+				"type":    "invalid_request_error",
+			},
+		})
+		return
+	}
+
 	// 平台级 RPM 限流：额度耗尽时在代理内部排队，直到窗口腾出空位。
-	// 槽位在鉴权与模型匹配之后才申请，因此本地 401/404/400 不消耗配额。
+	// 槽位在鉴权与轮询选择之后才申请，因此本地 401/404/400 不消耗配额。
+	// 零重试语义：上游状态原样转发（含 5xx），连接失败仍为 502，
+	// 不调用下一个候选——失败转移不在本代理的职责内。
 	// platform.RPM == 0 表示未配置限流，完全不申请槽位。
 	if h.limiters != nil && platform.RPM > 0 {
 		result, err := h.limiters.Acquire(r.Context(), platform.ID, platform.RPM)
@@ -217,7 +278,7 @@ func (h *ProxyHandler) handleListModels(w http.ResponseWriter, r *http.Request) 
 		OwnedBy string `json:"owned_by"`
 	}, 0, len(models))
 
-	for modelID, platformID := range models {
+	for modelID, platformIDs := range models {
 		data = append(data, struct {
 			ID      string `json:"id"`
 			Object  string `json:"object"`
@@ -227,7 +288,7 @@ func (h *ProxyHandler) handleListModels(w http.ResponseWriter, r *http.Request) 
 			ID:      modelID,
 			Object:  "model",
 			Created: 1788944949,
-			OwnedBy: platformID,
+			OwnedBy: strings.Join(platformIDs, ","),
 		})
 	}
 

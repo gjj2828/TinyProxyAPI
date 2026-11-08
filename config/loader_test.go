@@ -3,6 +3,8 @@ package config
 
 import (
 	"os"
+	"slices"
+	"strings"
 	"testing"
 )
 
@@ -47,8 +49,8 @@ platform = "openai"
 	if cfg.Platforms["openai"].BaseURL != "https://api.openai.com" {
 		t.Errorf("expected openai base_url https://api.openai.com, got %s", cfg.Platforms["openai"].BaseURL)
 	}
-	if cfg.Models["gpt-4o"] != "openai" {
-		t.Errorf("expected gpt-4o -> openai, got %s", cfg.Models["gpt-4o"])
+	if !slices.Equal(cfg.Models["gpt-4o"], []string{"openai"}) {
+		t.Errorf("expected gpt-4o -> [openai], got %v", cfg.Models["gpt-4o"])
 	}
 	if len(cfg.AllowedKeys) != 3 {
 		t.Errorf("expected 3 allowed keys, got %d", len(cfg.AllowedKeys))
@@ -91,19 +93,19 @@ func TestLoadConfig_ModelsByProtocol(t *testing.T) {
 		t.Fatalf("LoadConfig failed: %v", err)
 	}
 
-	// 扁平写法进入 Models
-	if cfg.Models["gpt-5"] != "zn" {
-		t.Errorf("expected models.gpt-5 -> zn, got %s", cfg.Models["gpt-5"])
+	// 扁平写法进入 Models（单值归一化为单元素列表）
+	if !slices.Equal(cfg.Models["gpt-5"], []string{"zn"}) {
+		t.Errorf("expected models.gpt-5 -> [zn], got %v", cfg.Models["gpt-5"])
 	}
-	if cfg.Models["gpt-4o"] != "zn" {
-		t.Errorf("expected models.gpt-4o -> zn, got %s", cfg.Models["gpt-4o"])
+	if !slices.Equal(cfg.Models["gpt-4o"], []string{"zn"}) {
+		t.Errorf("expected models.gpt-4o -> [zn], got %v", cfg.Models["gpt-4o"])
 	}
 	// 协议覆盖进入 ModelsByProtocol
-	if got := cfg.ModelsByProtocol["openai"]["gpt-5"]; got != "anthropic" {
-		t.Errorf("expected models.openai.gpt-5 -> anthropic, got %s", got)
+	if !slices.Equal(cfg.ModelsByProtocol["openai"]["gpt-5"], []string{"anthropic"}) {
+		t.Errorf("expected models.openai.gpt-5 -> [anthropic], got %v", cfg.ModelsByProtocol["openai"]["gpt-5"])
 	}
-	if got := cfg.ModelsByProtocol["anthropic"]["claude-sonnet-4"]; got != "anthropic" {
-		t.Errorf("expected models.anthropic.claude-sonnet-4 -> anthropic, got %s", got)
+	if !slices.Equal(cfg.ModelsByProtocol["anthropic"]["claude-sonnet-4"], []string{"anthropic"}) {
+		t.Errorf("expected models.anthropic.claude-sonnet-4 -> [anthropic], got %v", cfg.ModelsByProtocol["anthropic"]["claude-sonnet-4"])
 	}
 	// 协议覆盖不应污染通用映射
 	if _, ok := cfg.Models["claude-sonnet-4"]; ok {
@@ -156,5 +158,185 @@ func TestLoadConfig_NegativeRPMFails(t *testing.T) {
 
 	if _, err := LoadConfig(tmpfile.Name()); err == nil {
 		t.Fatal("rpm 为负数时 LoadConfig 应报错")
+	}
+}
+
+// TestLoadConfig_ModelPlatformLists 验证 [models] 与 [models.<protocol>] 的值
+// 兼容单值字符串与候选列表两种写法，且列表顺序严格保留。
+func TestLoadConfig_ModelPlatformLists(t *testing.T) {
+	content := `
+[models]
+"single" = "p1"
+"list" = ["p1", "p2", "p3"]
+
+[models.openai]
+"protocol-list" = ["q1", "q2"]
+`
+	tmpfile, err := os.CreateTemp("", "config-*.toml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(tmpfile.Name())
+	if _, err := tmpfile.WriteString(content); err != nil {
+		t.Fatal(err)
+	}
+	tmpfile.Close()
+
+	cfg, err := LoadConfig(tmpfile.Name())
+	if err != nil {
+		t.Fatalf("LoadConfig failed: %v", err)
+	}
+
+	if !slices.Equal(cfg.Models["single"], []string{"p1"}) {
+		t.Errorf("单值写法应解析为单元素列表 [p1]，实际 %v", cfg.Models["single"])
+	}
+	if !slices.Equal(cfg.Models["list"], []string{"p1", "p2", "p3"}) {
+		t.Errorf("列表顺序应严格为 p1,p2,p3，实际 %v", cfg.Models["list"])
+	}
+	if !slices.Equal(cfg.ModelsByProtocol["openai"]["protocol-list"], []string{"q1", "q2"}) {
+		t.Errorf("协议列表顺序应严格为 q1,q2，实际 %v", cfg.ModelsByProtocol["openai"]["protocol-list"])
+	}
+}
+
+// TestLoadConfig_ProtocolModelPlatformLists 验证协议子表内的值同样接受
+// 单值字符串与候选列表两种写法，且不污染通用映射。
+func TestLoadConfig_ProtocolModelPlatformLists(t *testing.T) {
+	content := `
+[models.openai]
+"single" = "q1"
+"list" = ["q1", "q2"]
+`
+	tmpfile, err := os.CreateTemp("", "config-*.toml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(tmpfile.Name())
+	if _, err := tmpfile.WriteString(content); err != nil {
+		t.Fatal(err)
+	}
+	tmpfile.Close()
+
+	cfg, err := LoadConfig(tmpfile.Name())
+	if err != nil {
+		t.Fatalf("LoadConfig failed: %v", err)
+	}
+
+	if !slices.Equal(cfg.ModelsByProtocol["openai"]["single"], []string{"q1"}) {
+		t.Errorf("协议子表单值写法应解析为 [q1]，实际 %v", cfg.ModelsByProtocol["openai"]["single"])
+	}
+	if !slices.Equal(cfg.ModelsByProtocol["openai"]["list"], []string{"q1", "q2"}) {
+		t.Errorf("协议子表列表顺序应严格为 q1,q2，实际 %v", cfg.ModelsByProtocol["openai"]["list"])
+	}
+	// 协议子表不应污染通用映射
+	if _, ok := cfg.Models["single"]; ok {
+		t.Errorf("协议子表条目不应出现在通用 Models 中")
+	}
+	if _, ok := cfg.Models["list"]; ok {
+		t.Errorf("协议子表条目不应出现在通用 Models 中")
+	}
+}
+
+// TestLoadConfig_EmptyModelPlatformListFails 验证空候选列表被拒绝，
+// 且协议子表的错误前缀是 [models.<protocol>]。
+func TestLoadConfig_EmptyModelPlatformListFails(t *testing.T) {
+	cases := []struct {
+		name        string
+		content     string
+		wantInErr   string
+	}{
+		{
+			name: "generic",
+			content: `[models]
+"list" = []
+`,
+			wantInErr: "[models].list",
+		},
+		{
+			name: "protocol",
+			content: `[models.openai]
+"list" = []
+`,
+			wantInErr: "[models.openai].list",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tmpfile, err := os.CreateTemp("", "config-*.toml")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer os.Remove(tmpfile.Name())
+			if _, err := tmpfile.WriteString(tc.content); err != nil {
+				t.Fatal(err)
+			}
+			tmpfile.Close()
+
+			if _, err := LoadConfig(tmpfile.Name()); err == nil {
+				t.Fatalf("空候选列表应报错")
+			} else {
+				if !strings.Contains(err.Error(), tc.wantInErr) {
+					t.Errorf("错误应包含 %q，实际 %v", tc.wantInErr, err)
+				}
+				if !strings.Contains(err.Error(), "non-empty array") {
+					t.Errorf("错误应包含 non-empty array，实际 %v", err)
+				}
+			}
+		})
+	}
+}
+
+// TestLoadConfig_EmptyModelPlatformIDFails 验证候选列表中的空字符串元素被拒绝。
+func TestLoadConfig_EmptyModelPlatformIDFails(t *testing.T) {
+	content := `
+[models]
+"list" = ["", "p2"]
+`
+	tmpfile, err := os.CreateTemp("", "config-*.toml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(tmpfile.Name())
+	if _, err := tmpfile.WriteString(content); err != nil {
+		t.Fatal(err)
+	}
+	tmpfile.Close()
+
+	if _, err := LoadConfig(tmpfile.Name()); err == nil {
+		t.Fatal("空 platform id 元素应报错")
+	} else {
+		if !strings.Contains(err.Error(), "[models].list") {
+			t.Errorf("错误应包含 [models].list，实际 %v", err)
+		}
+		if !strings.Contains(err.Error(), "platform id must not be empty") {
+			t.Errorf("错误应包含 platform id must not be empty，实际 %v", err)
+		}
+	}
+}
+
+// TestLoadConfig_InvalidModelPlatformListElementFails 验证候选列表中的非字符串元素被拒绝。
+func TestLoadConfig_InvalidModelPlatformListElementFails(t *testing.T) {
+	content := `
+[models]
+"list" = ["p1", 42]
+`
+	tmpfile, err := os.CreateTemp("", "config-*.toml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(tmpfile.Name())
+	if _, err := tmpfile.WriteString(content); err != nil {
+		t.Fatal(err)
+	}
+	tmpfile.Close()
+
+	if _, err := LoadConfig(tmpfile.Name()); err == nil {
+		t.Fatal("非字符串元素应报错")
+	} else {
+		if !strings.Contains(err.Error(), "[models].list") {
+			t.Errorf("错误应包含 [models].list，实际 %v", err)
+		}
+		if !strings.Contains(err.Error(), "platform id string") {
+			t.Errorf("错误应包含 platform id string，实际 %v", err)
+		}
 	}
 }

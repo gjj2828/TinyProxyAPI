@@ -21,6 +21,7 @@ import (
 	"github.com/gjj2828/TinyProxyAPI/logfile"
 	"github.com/gjj2828/TinyProxyAPI/matcher"
 	"github.com/gjj2828/TinyProxyAPI/requestlog"
+	"github.com/gjj2828/TinyProxyAPI/routing"
 	"github.com/gjj2828/TinyProxyAPI/signal"
 	"github.com/gjj2828/TinyProxyAPI/state"
 	"github.com/gjj2828/TinyProxyAPI/tray"
@@ -249,6 +250,9 @@ func main() {
 		showError("配置加载失败", fmt.Sprintf("failed to load config: %v\n\n路径: %s", err, configPath))
 		return
 	}
+	// 初始加载是修订号 1：修订号随 matcher 的配置快照流转进轮询注册表，
+	// 用于识别旧 revision 的迟到在途请求（见 config.Config.Revision 注释）。
+	conf.Revision = 1
 
 	// 界面状态独立存于用户目录 ~/.tinyproxyapi/state.json，不碰 config.toml
 	var stateErr error
@@ -382,7 +386,11 @@ func main() {
 	// 因此改配置不会清空已用配额，避免瞬间向上游倾泻一批请求。
 	registry := limiter.NewRegistry(limiter.DefaultWindow)
 	applyLimits(conf, registry)
-	h := handler.NewProxyHandler(m, registry)
+	// 轮询注册表与限流注册表同处创建、同样跨热重载存活（applyReload 只替换
+	// matcher，不碰 rotator）：轮询位置不因改配置而丢失；
+	// 旧 revision 的迟到在途请求由注册表按 revision 拒绝改写状态。
+	rotator := routing.NewRegistry()
+	h := handler.NewProxyHandler(m, registry, rotator)
 
 	// 请求日志中间件常驻在代理 handler 外层：它不是在开启时才挂上去，
 	// 而是始终包在外面，由 recorder 的开关决定每个请求是否记录。
@@ -428,19 +436,28 @@ func main() {
 		}()
 	}
 
-	// 处理热重载信号
+	// 处理热重载信号。
+	// revision 在 goroutine 启动前初始化为当前配置的修订号：此后它只属于
+	// 这个 goroutine（每次重载成功才递增，失败不递增），随新 matcher 的
+	// 配置快照流转给轮询注册表，用于识别旧 revision 的迟到在途请求。
+	revision := conf.Revision
 	go func() {
 		for range reload {
 			log.Println("reloading config...")
 			newCfg, err := config.LoadConfig(configPath)
 			if err != nil {
+				// 加载失败：不递增 revision，轮询注册表继续认旧 revision。
 				log.Printf("failed to reload config: %v", err)
 				continue
 			}
+			// 加载成功才递增，并把新修订号写进新配置：它随 matcher 快照
+			// 进入轮询注册表，revision 只随配置流转，不回写全局 conf。
+			revision++
+			newCfg.Revision = revision
 			// 复用现有 handler 与注册表：仅同步 rpm 上限并原子替换 matcher 指针。
 			// 这样 HTTP server 持有的 handler 永远不变，但 ServeHTTP
 			// 内部每次都会 Load 最新 matcher，新请求立即走新配置；
-			// 注册表不重建，因此窗口历史（已用配额）得以保留。
+			// 注册表不重建，因此窗口历史（已用配额）与轮询位置得以保留。
 			applyReload(newCfg, registry, h, sink)
 			// 注意：这里**不要**把 newCfg 写回全局 conf。
 			// 启动之后全局 conf 再无人读取（matcher 与限流上限都持有各自的快照），

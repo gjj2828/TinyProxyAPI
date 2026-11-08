@@ -422,7 +422,7 @@ func TestApplyReload_PushesLogConfigToSink(t *testing.T) {
 		Log: config.LogConfig{MaxLines: 77, LogToFile: false, MaxFileMB: 1, KeepFiles: 3},
 	}
 	reg := limiter.NewRegistry(time.Second)
-	h := handler.NewProxyHandler(matcher.NewMatcher(cfg), reg)
+	h := handler.NewProxyHandler(matcher.NewMatcher(cfg), reg, nil)
 	sink, win, _ := newTestSink(t)
 	defer sink.Close()
 

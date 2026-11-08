@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -29,21 +30,32 @@ func TestProxyHandler_ServeHTTP(t *testing.T) {
 		Platforms: map[string]config.Platform{
 			"test": {BaseURL: "https://api.example.com", APIKey: "sk-test-key"},
 		},
-		Models: map[string]string{
-			"test-model": "test",
+		Models: map[string][]string{
+			"test-model": {"test"},
 		},
 	}
 	m := matcher.NewMatcher(cfg)
-	h := NewProxyHandler(m, nil)
+	h := NewProxyHandler(m, nil, nil)
 
-	// Test 404 for unknown model (fallback to nonexistent default platform)
+	// 鉴权先于轮询：未知模型回退默认平台拿到候选后，无凭证的请求在鉴权环节先失败 —— 401 而非 404
 	req := httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewBufferString(`{"model":"unknown"}`))
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, req)
 
+	if w.Code != http.StatusUnauthorized {
+		t.Errorf("expected 401 for missing auth before rotation, got %d", w.Code)
+	}
+
+	// 合法 Key + 未知平台：默认平台 "nonexistent" 不在 [platforms] 中 → 404
+	req = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewBufferString(`{"model":"unknown"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer valid-key-001")
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+
 	if w.Code != http.StatusNotFound {
-		t.Errorf("expected 404, got %d", w.Code)
+		t.Errorf("expected 404 for unknown platform, got %d", w.Code)
 	}
 
 	// Test 400 for invalid body
@@ -85,14 +97,14 @@ func TestProxyHandler_ListModels(t *testing.T) {
 			"openai":    {BaseURL: "https://api.openai.com", APIKey: "sk-test"},
 			"anthropic": {BaseURL: "https://api.anthropic.com", APIKey: "sk-test"},
 		},
-		Models: map[string]string{
-			"gpt-4o":                   "openai",
-			"gpt-4o-mini":              "openai",
-			"claude-sonnet-4-20250514": "anthropic",
+		Models: map[string][]string{
+			"gpt-4o":                   {"openai"},
+			"gpt-4o-mini":              {"openai"},
+			"claude-sonnet-4-20250514": {"anthropic"},
 		},
 	}
 	m := matcher.NewMatcher(cfg)
-	h := NewProxyHandler(m, nil)
+	h := NewProxyHandler(m, nil, nil)
 
 	// Test 401 for missing Authorization header
 	req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
@@ -190,11 +202,11 @@ func TestProxyHandler_ProtocolRouting(t *testing.T) {
 		Platforms: map[string]config.Platform{
 			"up": {BaseURL: upstream.URL, APIKey: "sk-upstream"},
 		},
-		Models: map[string]string{
-			"model-a": "up",
+		Models: map[string][]string{
+			"model-a": {"up"},
 		},
 	}
-	h := NewProxyHandler(matcher.NewMatcher(cfg), nil)
+	h := NewProxyHandler(matcher.NewMatcher(cfg), nil, nil)
 
 	cases := []struct {
 		name          string
@@ -271,11 +283,11 @@ func TestProxyHandler_EndpointRouting(t *testing.T) {
 		Platforms: map[string]config.Platform{
 			"up": {BaseURL: "https://api.example.com", APIKey: "sk-upstream"},
 		},
-		Models: map[string]string{
-			"model-a": "up",
+		Models: map[string][]string{
+			"model-a": {"up"},
 		},
 	}
-	h := NewProxyHandler(matcher.NewMatcher(cfg), nil)
+	h := NewProxyHandler(matcher.NewMatcher(cfg), nil, nil)
 
 	// 不支持的端点 → 404
 	req := httptest.NewRequest(http.MethodPost, "/v1/embeddings", bytes.NewBufferString(`{"model":"model-a"}`))
@@ -345,9 +357,9 @@ func TestProxyHandler_TokenEndpointGuards(t *testing.T) {
 		Platforms: map[string]config.Platform{
 			"up": {BaseURL: upstream.URL, APIKey: "sk-upstream"},
 		},
-		Models: map[string]string{"model-a": "up"},
+		Models: map[string][]string{"model-a": {"up"}},
 	}
-	h := NewProxyHandler(matcher.NewMatcher(cfg), nil)
+	h := NewProxyHandler(matcher.NewMatcher(cfg), nil, nil)
 
 	cases := []struct {
 		name         string
@@ -428,11 +440,11 @@ func newRateLimitedHandler(t *testing.T, rpm int, window time.Duration) (*ProxyH
 		Platforms: map[string]config.Platform{
 			"up": {BaseURL: upstream.URL, APIKey: "sk-upstream", RPM: rpm},
 		},
-		Models: map[string]string{"model-a": "up", "model-b": "up"},
+		Models: map[string][]string{"model-a": {"up"}, "model-b": {"up"}},
 	}
 	registry := limiter.NewRegistry(window)
 	registry.SetLimits(map[string]int{"up": rpm})
-	return NewProxyHandler(matcher.NewMatcher(cfg), registry), arrivals
+	return NewProxyHandler(matcher.NewMatcher(cfg), registry, nil), arrivals
 }
 
 // newAuthorizedRequest 构造一个带合法客户端凭证的请求。
@@ -625,7 +637,7 @@ func newQuotaTestHandler(t *testing.T, upstreamStatus int, build func(baseURL st
 		limits[id] = p.RPM
 	}
 	registry.SetLimits(limits)
-	return NewProxyHandler(matcher.NewMatcher(cfg), registry), &hits
+	return NewProxyHandler(matcher.NewMatcher(cfg), registry, nil), &hits
 }
 
 // TestProxyHandler_LocalRoutingErrorDoesNotConsumeQuota 验证本地直接失败的 404
@@ -652,7 +664,7 @@ func TestProxyHandler_LocalRoutingErrorDoesNotConsumeQuota(t *testing.T) {
 					Platforms: map[string]config.Platform{
 						"up": {BaseURL: baseURL, APIKey: "sk-upstream", RPM: 1},
 					},
-					Models: map[string]string{"ok-model": "up"},
+					Models: map[string][]string{"ok-model": {"up"}},
 				}
 			},
 		},
@@ -668,7 +680,7 @@ func TestProxyHandler_LocalRoutingErrorDoesNotConsumeQuota(t *testing.T) {
 						"up": {BaseURL: baseURL, APIKey: "sk-upstream", RPM: 1},
 					},
 					// model-a 指向一个不存在的平台 → 404。
-					Models: map[string]string{"ok-model": "up", "model-a": "gone"},
+					Models: map[string][]string{"ok-model": {"up"}, "model-a": {"gone"}},
 				}
 			},
 		},
@@ -731,7 +743,7 @@ func TestProxyHandler_InvalidBodyDoesNotConsumeQuota(t *testing.T) {
 			Platforms: map[string]config.Platform{
 				"up": {BaseURL: baseURL, APIKey: "sk-upstream", RPM: 1},
 			},
-			Models: map[string]string{"ok-model": "up"},
+			Models: map[string][]string{"ok-model": {"up"}},
 		}
 	})
 
@@ -784,7 +796,7 @@ func TestProxyHandler_UpstreamErrorConsumesQuota(t *testing.T) {
 			Platforms: map[string]config.Platform{
 				"up": {BaseURL: baseURL, APIKey: "sk-upstream", RPM: 1},
 			},
-			Models: map[string]string{"ok-model": "up"},
+			Models: map[string][]string{"ok-model": {"up"}},
 		}
 	})
 
@@ -905,7 +917,7 @@ func TestProxyHandler_UnlimitedPlatformDoesNotAcquireSlot(t *testing.T) {
 			// RPM 未配置（0）= 不限流。
 			"up": {BaseURL: upstream.URL, APIKey: "sk-upstream"},
 		},
-		Models: map[string]string{"model-a": "up"},
+		Models: map[string][]string{"model-a": {"up"}},
 	}
 	registry := limiter.NewRegistry(time.Second)
 	// 注册表里为该平台预建一个**上限为 5** 的真实限流器：
@@ -913,7 +925,7 @@ func TestProxyHandler_UnlimitedPlatformDoesNotAcquireSlot(t *testing.T) {
 	// 若用上限 0 的限流器，limiter 的 limit<=0 分支不记账，
 	// 窗口计数恒为 0，就无法区分「没调用 Acquire」和「调用了但没记账」。
 	registry.SetLimits(map[string]int{"up": 5})
-	h := NewProxyHandler(matcher.NewMatcher(cfg), registry)
+	h := NewProxyHandler(matcher.NewMatcher(cfg), registry, nil)
 
 	req := newAuthorizedRequest("/v1/responses", "model-a")
 	w := httptest.NewRecorder()
@@ -950,4 +962,365 @@ func waitForQueue(t *testing.T, h *ProxyHandler) {
 		time.Sleep(time.Millisecond)
 	}
 	t.Fatal("等待排队超时")
+}
+
+// hitRecorder 线程安全地记录每个上游收到的请求（按名称）。
+type hitRecorder struct {
+	mu   sync.Mutex
+	hits []string
+}
+
+func (h *hitRecorder) record(name string) {
+	h.mu.Lock()
+	h.hits = append(h.hits, name)
+	h.mu.Unlock()
+}
+
+// snapshot 返回当前命中序列的副本。
+func (h *hitRecorder) snapshot() []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := make([]string, len(h.hits))
+	copy(out, h.hits)
+	return out
+}
+
+// count 返回名为 name 的上游的命中次数。
+func (h *hitRecorder) count(name string) int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	n := 0
+	for _, got := range h.hits {
+		if got == name {
+			n++
+		}
+	}
+	return n
+}
+
+// newUpstream 启动一个记录命中的本地上游（名称用于断言轮询顺序），
+// 并把到达记录写入共享的 hitRecorder。
+func newUpstream(t *testing.T, name string, rec *hitRecorder, status int) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rec.record(name)
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// rrPost 向 handler 发一个带 Bearer 凭证的 POST 请求，返回响应记录器。
+// auth 传空字符串表示不带凭证头（缺 Key 场景）。
+func rrPost(t *testing.T, h *ProxyHandler, path, model, auth string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, path, bytes.NewBufferString(`{"model":"`+model+`"}`))
+	req.Header.Set("Content-Type", "application/json")
+	if auth != "" {
+		req.Header.Set("Authorization", "Bearer "+auth)
+	}
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	return w
+}
+
+// rrConfig 构造轮询测试的公共配置骨架：白名单 client-key，给定平台与模型候选列表。
+func rrConfig(platforms map[string]config.Platform, models map[string][]string) *config.Config {
+	return &config.Config{
+		AllowedKeys: []string{"client-key"},
+		Platforms:   platforms,
+		Models:      models,
+	}
+}
+
+// TestProxyHandlerRoundRobinAcrossPlatforms 验证两个上游依次收到 4 个请求，
+// 上游观察到的顺序是 A, B, A, B。
+func TestProxyHandlerRoundRobinAcrossPlatforms(t *testing.T) {
+	rec := &hitRecorder{}
+	a := newUpstream(t, "A", rec, http.StatusOK)
+	b := newUpstream(t, "B", rec, http.StatusOK)
+	cfg := rrConfig(map[string]config.Platform{
+		"a": {BaseURL: a.URL, APIKey: "sk-a"},
+		"b": {BaseURL: b.URL, APIKey: "sk-b"},
+	}, map[string][]string{"m": {"a", "b"}})
+	h := NewProxyHandler(matcher.NewMatcher(cfg), nil, nil)
+
+	for i := 0; i < 4; i++ {
+		if w := rrPost(t, h, "/v1/chat/completions", "m", "client-key"); w.Code != http.StatusOK {
+			t.Fatalf("请求 %d：期望 200，实际 %d", i+1, w.Code)
+		}
+	}
+	if got := rec.snapshot(); !slices.Equal(got, []string{"A", "B", "A", "B"}) {
+		t.Errorf("上游请求顺序应为 A,B,A,B，实际 %v", got)
+	}
+}
+
+// TestProxyHandlerNoRetryAfterUpstreamFailure 验证零重试：A 返回 500 时
+// 响应仍为 500，B 的命中数为 0（不做故障转移）。
+func TestProxyHandlerNoRetryAfterUpstreamFailure(t *testing.T) {
+	rec := &hitRecorder{}
+	a := newUpstream(t, "A", rec, http.StatusInternalServerError)
+	b := newUpstream(t, "B", rec, http.StatusOK)
+	cfg := rrConfig(map[string]config.Platform{
+		"a": {BaseURL: a.URL, APIKey: "sk-a"},
+		"b": {BaseURL: b.URL, APIKey: "sk-b"},
+	}, map[string][]string{"m": {"a", "b"}})
+	h := NewProxyHandler(matcher.NewMatcher(cfg), nil, nil)
+
+	// 第 1 个请求轮到 A：500 原样透传，不重试 B
+	if w := rrPost(t, h, "/v1/chat/completions", "m", "client-key"); w.Code != http.StatusInternalServerError {
+		t.Fatalf("上游 500 应原样透传，期望 500，实际 %d", w.Code)
+	}
+	if n := rec.count("B"); n != 0 {
+		t.Errorf("零重试：B 的命中数应为 0，实际 %d", n)
+	}
+
+	// 第 2 个请求才轮到 B
+	if w := rrPost(t, h, "/v1/chat/completions", "m", "client-key"); w.Code != http.StatusOK {
+		t.Fatalf("期望 200，实际 %d", w.Code)
+	}
+	if got := rec.snapshot(); !slices.Equal(got, []string{"A", "B"}) {
+		t.Errorf("上游命中顺序应为 A,B，实际 %v", got)
+	}
+}
+
+// TestProxyHandlerConnectionFailureDoesNotFailOver 验证零重试：A 不可连接时
+// 响应为 502，B 的命中数为 0。
+func TestProxyHandlerConnectionFailureDoesNotFailOver(t *testing.T) {
+	rec := &hitRecorder{}
+	// A 不可连接：用已关闭的上游地址
+	dead := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	deadURL := dead.URL
+	dead.Close()
+	b := newUpstream(t, "B", rec, http.StatusOK)
+	cfg := rrConfig(map[string]config.Platform{
+		"a": {BaseURL: deadURL, APIKey: "sk-a"},
+		"b": {BaseURL: b.URL, APIKey: "sk-b"},
+	}, map[string][]string{"m": {"a", "b"}})
+	h := NewProxyHandler(matcher.NewMatcher(cfg), nil, nil)
+
+	if w := rrPost(t, h, "/v1/chat/completions", "m", "client-key"); w.Code != http.StatusBadGateway {
+		t.Fatalf("连接失败应返回 502，实际 %d", w.Code)
+	}
+	if n := rec.count("B"); n != 0 {
+		t.Errorf("连接失败不故障转移：B 的命中数应为 0，实际 %d", n)
+	}
+}
+
+// TestProxyHandlerAuthFailureDoesNotAdvanceRotation 验证 401 不推进轮询位置：
+// 错误 Key 请求返回 401 后，正确 Key 的请求仍走候选列表第一个 platform。
+func TestProxyHandlerAuthFailureDoesNotAdvanceRotation(t *testing.T) {
+	rec := &hitRecorder{}
+	a := newUpstream(t, "A", rec, http.StatusOK)
+	b := newUpstream(t, "B", rec, http.StatusOK)
+	cfg := rrConfig(map[string]config.Platform{
+		"a": {BaseURL: a.URL, APIKey: "sk-a"},
+		"b": {BaseURL: b.URL, APIKey: "sk-b"},
+	}, map[string][]string{"m": {"a", "b"}})
+	h := NewProxyHandler(matcher.NewMatcher(cfg), nil, nil)
+
+	// 错误 Key：401，轮询位置不得推进
+	if w := rrPost(t, h, "/v1/chat/completions", "m", "wrong-key"); w.Code != http.StatusUnauthorized {
+		t.Fatalf("错误 Key 应返回 401，实际 %d", w.Code)
+	}
+	// 正确 Key：仍命中候选列表第一个 platform（A）
+	if w := rrPost(t, h, "/v1/chat/completions", "m", "client-key"); w.Code != http.StatusOK {
+		t.Fatalf("期望 200，实际 %d", w.Code)
+	}
+	if got := rec.snapshot(); !slices.Equal(got, []string{"A"}) {
+		t.Errorf("401 后正确请求应命中第一个候选 A，实际 %v", got)
+	}
+}
+
+// TestProxyHandlerMissingPlatformAfterAuthAdvancesRotation 验证未知平台在鉴权后
+// 本地 404 且轮询位置已推进：候选为 ["missing", "up"] 时，无 Key 返回 401；
+// 正确 Key 返回 404（missing 不在 [platforms]）；再一个正确 Key 请求命中 up。
+func TestProxyHandlerMissingPlatformAfterAuthAdvancesRotation(t *testing.T) {
+	rec := &hitRecorder{}
+	up := newUpstream(t, "up", rec, http.StatusOK)
+	cfg := rrConfig(map[string]config.Platform{
+		"up": {BaseURL: up.URL, APIKey: "sk-up"},
+	}, map[string][]string{"m": {"missing", "up"}})
+	h := NewProxyHandler(matcher.NewMatcher(cfg), nil, nil)
+
+	// 无 Key：401
+	if w := rrPost(t, h, "/v1/chat/completions", "m", ""); w.Code != http.StatusUnauthorized {
+		t.Fatalf("无 Key 应返回 401，实际 %d", w.Code)
+	}
+	// 正确 Key：第一个候选 missing 不存在 → 404，且不访问上游
+	w := rrPost(t, h, "/v1/chat/completions", "m", "client-key")
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("未知平台应返回 404，实际 %d", w.Code)
+	}
+	if !strings.Contains(w.Body.String(), "missing") {
+		t.Errorf("404 错误体应包含实际 ID missing，实际：%s", w.Body.String())
+	}
+	// 轮询位置已推进：下一个正确 Key 请求命中 up
+	if w := rrPost(t, h, "/v1/chat/completions", "m", "client-key"); w.Code != http.StatusOK {
+		t.Fatalf("期望 200，实际 %d", w.Code)
+	}
+	if n := rec.count("up"); n != 1 {
+		t.Errorf("up 的命中数应为 1，实际 %d", n)
+	}
+}
+
+// TestProxyHandlerGenericAndProtocolRotationAreIndependent 验证同名模型的
+// 通用列表 [A,B] 与 OpenAI 专用列表 [C,D] 各自独立轮询：
+// OpenAI 请求依次命中 C,D；Responses 请求依次命中 A,B。
+func TestProxyHandlerGenericAndProtocolRotationAreIndependent(t *testing.T) {
+	rec := &hitRecorder{}
+	a := newUpstream(t, "A", rec, http.StatusOK)
+	b := newUpstream(t, "B", rec, http.StatusOK)
+	c := newUpstream(t, "C", rec, http.StatusOK)
+	d := newUpstream(t, "D", rec, http.StatusOK)
+	cfg := &config.Config{
+		AllowedKeys: []string{"client-key"},
+		Platforms: map[string]config.Platform{
+			"a": {BaseURL: a.URL, APIKey: "sk-a"},
+			"b": {BaseURL: b.URL, APIKey: "sk-b"},
+			"c": {BaseURL: c.URL, APIKey: "sk-c"},
+			"d": {BaseURL: d.URL, APIKey: "sk-d"},
+		},
+		Models: map[string][]string{"m": {"a", "b"}},
+		ModelsByProtocol: map[string]map[string][]string{
+			"openai": {"m": {"c", "d"}},
+		},
+	}
+	h := NewProxyHandler(matcher.NewMatcher(cfg), nil, nil)
+
+	// OpenAI（/v1/chat/completions）走专用列表，依次 C、D
+	for i := 0; i < 2; i++ {
+		if w := rrPost(t, h, "/v1/chat/completions", "m", "client-key"); w.Code != http.StatusOK {
+			t.Fatalf("openai 请求 %d：期望 200，实际 %d", i+1, w.Code)
+		}
+	}
+	// Responses（/v1/responses）走通用列表，依次 A、B
+	for i := 0; i < 2; i++ {
+		if w := rrPost(t, h, "/v1/responses", "m", "client-key"); w.Code != http.StatusOK {
+			t.Fatalf("responses 请求 %d：期望 200，实际 %d", i+1, w.Code)
+		}
+	}
+	if got := rec.snapshot(); !slices.Equal(got, []string{"C", "D", "A", "B"}) {
+		t.Errorf("上游命中顺序应为 C,D,A,B，实际 %v", got)
+	}
+}
+
+// TestProxyHandlerGenericRotationIsPerProtocol 验证同一通用列表 [A,B] 下
+// 各协议内部严格轮询且协议间独立：OpenAI 两次命中 A,B；Anthropic 两次命中 A,B。
+func TestProxyHandlerGenericRotationIsPerProtocol(t *testing.T) {
+	rec := &hitRecorder{}
+	a := newUpstream(t, "A", rec, http.StatusOK)
+	b := newUpstream(t, "B", rec, http.StatusOK)
+	cfg := rrConfig(map[string]config.Platform{
+		"a": {BaseURL: a.URL, APIKey: "sk-a"},
+		"b": {BaseURL: b.URL, APIKey: "sk-b"},
+	}, map[string][]string{"m": {"a", "b"}})
+	h := NewProxyHandler(matcher.NewMatcher(cfg), nil, nil)
+
+	// OpenAI 下连续两次命中 A、B
+	for i := 0; i < 2; i++ {
+		if w := rrPost(t, h, "/v1/chat/completions", "m", "client-key"); w.Code != http.StatusOK {
+			t.Fatalf("openai 请求 %d：期望 200，实际 %d", i+1, w.Code)
+		}
+	}
+	// Anthropic 下第一次命中 A、第二次命中 B（与 OpenAI 的轮询互不影响）
+	for i := 0; i < 2; i++ {
+		if w := rrPost(t, h, "/v1/messages", "m", "client-key"); w.Code != http.StatusOK {
+			t.Fatalf("anthropic 请求 %d：期望 200，实际 %d", i+1, w.Code)
+		}
+	}
+	if got := rec.snapshot(); !slices.Equal(got, []string{"A", "B", "A", "B"}) {
+		t.Errorf("上游命中顺序应为 A,B,A,B（每协议内部独立轮询），实际 %v", got)
+	}
+}
+
+// TestProxyHandlerRPMDoesNotSkipSelectedPlatform 验证轮询选中的平台被限流时，
+// 请求排队等待该平台的槽位，而不是跳到下一个候选：
+// 列表 [A,B] 且 A 的 RPM 为 1、B 不限流时，前两次请求依次选择 A、B；
+// 第三次必须等待 A 的槽位，等待期间 B 不新增命中，窗口释放后到达 A。
+func TestProxyHandlerRPMDoesNotSkipSelectedPlatform(t *testing.T) {
+	log.SetOutput(io.Discard)
+	defer log.SetOutput(os.Stderr)
+
+	rec := &hitRecorder{}
+	a := newUpstream(t, "A", rec, http.StatusOK)
+	b := newUpstream(t, "B", rec, http.StatusOK)
+	cfg := rrConfig(map[string]config.Platform{
+		"a": {BaseURL: a.URL, APIKey: "sk-a", RPM: 1},
+		"b": {BaseURL: b.URL, APIKey: "sk-b"},
+	}, map[string][]string{"m": {"a", "b"}})
+	// 可注入的短窗口（80ms），禁止依赖默认的 60s 窗口
+	registry := limiter.NewRegistry(80 * time.Millisecond)
+	registry.SetLimits(map[string]int{"a": 1})
+	h := NewProxyHandler(matcher.NewMatcher(cfg), registry, nil)
+
+	// 前两次请求依次选择 A、B
+	for i := 0; i < 2; i++ {
+		if w := rrPost(t, h, "/v1/chat/completions", "m", "client-key"); w.Code != http.StatusOK {
+			t.Fatalf("请求 %d：期望 200，实际 %d", i+1, w.Code)
+		}
+	}
+	if got := rec.snapshot(); !slices.Equal(got, []string{"A", "B"}) {
+		t.Fatalf("前两次请求应依次选择 A、B，实际 %v", got)
+	}
+
+	// 第三次轮回到 A，但 A 本窗口额度已用尽：在 goroutine 中发出，
+	// 等待期间断言上游没有收到 B 的新命中；窗口释放后第三次请求到达 A。
+	done := make(chan int, 1)
+	go func() {
+		done <- rrPost(t, h, "/v1/chat/completions", "m", "client-key").Code
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if n := rec.count("B"); n > 1 {
+			t.Fatalf("限流等待期间不得跳到 B，B 已有 %d 次命中", n)
+		}
+		select {
+		case code := <-done:
+			if code != http.StatusOK {
+				t.Fatalf("期望 200，实际 %d", code)
+			}
+			if got := rec.snapshot(); !slices.Equal(got, []string{"A", "B", "A"}) {
+				t.Errorf("第三次请求应到达 A，实际 %v", got)
+			}
+			return
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("第三次请求 2s 内未完成：限流槽位释放后应到达 A")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// TestNewProxyHandlerNilLimiterStaysNil 验证 registry 为 nil 时
+// h.limiters 是接口零值（nil），而不是装着 typed-nil 指针的非 nil 接口；
+// 普通请求不申请限流槽位且能正常完成。
+func TestNewProxyHandlerNilLimiterStaysNil(t *testing.T) {
+	rec := &hitRecorder{}
+	up := newUpstream(t, "up", rec, http.StatusOK)
+	cfg := rrConfig(map[string]config.Platform{
+		// RPM 已配置：有限流器时本应申请槽位，现在 registry 为 nil 则完全不申请。
+		"up": {BaseURL: up.URL, APIKey: "sk-upstream", RPM: 5},
+	}, map[string][]string{"m": {"up"}})
+	h := NewProxyHandler(matcher.NewMatcher(cfg), nil, nil)
+
+	// 若把 typed-nil 的 *limiter.Registry 直接装入接口，
+	// h.limiters == nil 将恒为 false，且调用其方法会 panic——构造函数必须显式判 nil。
+	if h.limiters != nil {
+		t.Fatalf("NewProxyHandler(m, nil, nil) 后 limiters 应为 nil 接口值，实际 %T", h.limiters)
+	}
+	if h.rotator == nil {
+		t.Fatal("rotator 传 nil 时应在构造函数内部创建新实例")
+	}
+
+	// 普通请求正常完成（不申请限流槽位）
+	if w := rrPost(t, h, "/v1/chat/completions", "m", "client-key"); w.Code != http.StatusOK {
+		t.Fatalf("期望 200，实际 %d", w.Code)
+	}
+	if got := rec.snapshot(); !slices.Equal(got, []string{"up"}) {
+		t.Errorf("上游应收到 1 个请求，实际 %v", got)
+	}
 }
