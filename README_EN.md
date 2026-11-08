@@ -63,6 +63,25 @@ platform = "openai"
 > Routing matches `(protocol, model) → platform`: first `[models.<protocol>]`, then `[models]`, then the `[default].platform` fallback.
 > So the same model name can point to different platforms across protocols. When forwarding to an Anthropic upstream the proxy uses `x-api-key` (adding a default `anthropic-version` if missing) and never leaks client credentials.
 
+### Ordered Multi-Platform Rotation
+
+The mapping values in `[models]` and `[models.<protocol>]` accept two forms:
+
+```toml
+# A string = a single platform (exactly the same as legacy configs)
+"agnes-3.0-flash" = "agnes"
+
+# An array = rotate through multiple platforms in order
+"agnes-3.0-flash" = ["agnes", "agnes-01", "agnes-02"]
+```
+
+- **Strict sequential cycling**: requests cycle through the array strictly in order — the 1st request goes to `agnes`, the 2nd to `agnes-01`, the 3rd to `agnes-02`, the 4th back to `agnes`, and so on. Each model, each protocol, and the generic mapping versus per-protocol mappings each keep their rotation position independently; none of them interfere with each other.
+- **No retry, no failover**: whatever the upstream returns (including 5xx), the proxy neither retries nor fails over to the next platform — the upstream response is passed through to the client unchanged. After a failure, the next request simply continues the normal rotation with no compensation.
+- **Auth failures do not advance the position**: a local auth failure (401) happens before the rotation choice and advances no position; once auth passes, the rotation position advances as usual — for example, hitting a platform id missing from `[platforms]` returns a local 404, but the position has already advanced, so the next request continues the rotation.
+- **RPM queues on the selected platform**: the per-platform rate limit applies only to the platform selected for this request — when its quota is exhausted the request waits in the proxy's internal queue instead of skipping to the next platform.
+- **Each rotating platform should stand for an independent upstream account/quota**: when several platform ids point at the same upstream API key they do **not** share a local rate-limit bucket (each id has its own bucket), so make sure every platform in a rotation array corresponds to a distinct account/quota.
+- **Failure logging**: every non-2xx response (upstream 4xx/5xx and local 401/404/400 alike) is recorded in the regular runtime log with the protocol, model, platform and status code; successful requests are not logged. This failure log is independent of the "record requests to file" feature and does not copy request bodies. RPM rate-limiter internal errors return 503; when a client cancels while waiting, no HTTP response is written.
+
 > ⚠️ **TOML Gotcha**: `allowed_keys` is a top-level key and must be placed **before all `[table]` sections**.
 > If placed after `[default]`, it gets grouped into the `[default]` table, but since the `DefaultConfig` struct has no `AllowedKeys` field, the value is **silently ignored**, causing all client keys to be rejected by the whitelist and the proxy returns 401 `invalid api key`.
 

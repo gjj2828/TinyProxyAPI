@@ -30,11 +30,15 @@ platform = "openai"
 #   openai     -> POST /v1/chat/completions  (OpenAI Chat Completions API)
 #   anthropic  -> POST /v1/messages          (Anthropic Messages API)
 [models]
+# 字符串表示单平台；数组表示按顺序轮询多个平台（失败也不改投）。
+# "agnes-3.0-flash" = ["agnes", "agnes-01", "agnes-02"]
 "gpt-4o" = "openai"
 "gpt-4o-mini" = "openai"
 "claude-sonnet-4-20250514" = "anthropic"
 
 # 可选：按协议覆盖，优先级高于上面的 [models]。
+# [models.<协议>] 的值同样支持字符串或数组（轮询规则与 [models] 一致）；
+# 但 [default].platform 仍只能是单个平台 ID（不支持数组）。
 # 适用场景：同一个模型名在不同协议下走不同的平台。
 # 例如让 gpt-4o 的 Responses 请求走 relay，其余协议仍走 openai：
 #
