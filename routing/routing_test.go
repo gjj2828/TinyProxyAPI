@@ -196,6 +196,32 @@ func TestRegistryStaleRevisionDoesNotMutateCurrentState(t *testing.T) {
 	}
 }
 
+// TestRegistryStaleRevisionSameListDoesNotAdvance 验证候选列表跨 reload 保持不变时，
+// 旧 revision 的迟到在途请求也不得推进共享位置：它返回调用方（旧）列表的
+// 第一个元素且不写状态，新 revision 的下一请求仍按原位置继续。
+func TestRegistryStaleRevisionSameListDoesNotAdvance(t *testing.T) {
+	r := NewRegistry()
+	key := Key{Protocol: "openai", Source: SourceGeneric, Model: "m"}
+	list := []string{"A", "B"}
+
+	// revision 2 生效：建立状态并推进一次（下一位置 = B）
+	if got, _ := r.Next(key, 2, list); got != "A" {
+		t.Fatalf("Next(rev2) = %q, want %q", got, "A")
+	}
+	// 旧 revision 1 的请求迟到（列表未变）：返回调用方列表第一个元素，不写状态
+	got, ok := r.Next(key, 1, list)
+	if !ok {
+		t.Fatalf("Next(旧 rev1) ok = false, want true")
+	}
+	if got != "A" {
+		t.Fatalf("Next(旧 rev1) = %q, want %q（调用方列表第一个元素）", got, "A")
+	}
+	// revision 2 的下一请求仍按原位置推进：B
+	if got, _ := r.Next(key, 2, list); got != "B" {
+		t.Fatalf("Next(rev2 后续) = %q, want %q（旧调用不得推进位置）", got, "B")
+	}
+}
+
 // TestRegistryConcurrentNextAssignsUniquePositions 验证 100 个 goroutine 并发调用
 // 不丢更新、不重号：三元素列表 100 次调用后每个元素出现次数差不超过 1，总数为 100。
 func TestRegistryConcurrentNextAssignsUniquePositions(t *testing.T) {

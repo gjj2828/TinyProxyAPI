@@ -52,11 +52,12 @@ func NewRegistry() *Registry {
 //   - SourceDefault：直接返回唯一候选，不创建也不修改轮询状态；
 //   - 请求 revision 高于状态 revision：新 revision 生效——列表相同则保留
 //     下一位置，列表不同则重置为 0，并更新状态 revision；
+//   - 请求 revision 低于状态 revision：这是旧 revision 的迟到在途请求——
+//     无论传入列表与当前状态是否一致，都返回传入列表的第一个元素，
+//     不修改当前状态。旧请求若改写状态，会把新 revision 已推进的位置
+//     打回，造成重复或跳号；
 //   - 请求 revision 等于状态 revision：列表相同则正常推进，列表不同则
-//     防御性重置为 0；
-//   - 请求 revision 低于状态 revision：这是旧 revision 的迟到在途请求，
-//     返回它自己旧列表的第一个元素，不修改当前状态——旧请求若改写状态，
-//     会把新 revision 已推进的位置打回旧列表，造成重复或跳号。
+//     防御性重置为 0。
 //
 // 列表比较用 slices.Equal；状态中的列表与传入列表都使用副本，
 // 避免调用方后续修改 platformIDs 影响内存状态。
@@ -89,17 +90,20 @@ func (r *Registry) Next(key Key, revision uint64, platformIDs []string) (string,
 		r.states[key] = state{list: list, next: (pick + 1) % len(list), revision: revision}
 		return list[pick], true
 
+	case revision < cur.revision:
+		// 旧 revision 的迟到在途请求：无论传入列表与当前状态是否一致，
+		// 都返回调用方列表的第一个元素，绝不写状态——旧请求改写状态会把
+		// 新 revision 已推进的位置打回，造成重复或跳号。
+		return list[0], true
+
 	case slices.Equal(cur.list, list):
 		// 同 revision 且列表未变：正常推进
 		r.states[key] = state{list: cur.list, next: (cur.next + 1) % len(list), revision: cur.revision}
 		return list[cur.next], true
 
 	default:
-		if revision == cur.revision {
-			// 同 revision 但列表变化（理论上不应发生）：防御性重置为 0
-			r.states[key] = state{list: list, next: 1 % len(list), revision: cur.revision}
-		}
-		// 旧 revision 的迟到在途请求：返回自己旧列表第一个元素，不改状态
+		// 走到这里的只剩「同 revision 但列表变化」（理论上不应发生）：防御性重置为 0
+		r.states[key] = state{list: list, next: 1 % len(list), revision: cur.revision}
 		return list[0], true
 	}
 }
