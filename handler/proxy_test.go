@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log"
 	"net/http"
@@ -21,9 +22,13 @@ import (
 	"github.com/gjj2828/TinyProxyAPI/config"
 	"github.com/gjj2828/TinyProxyAPI/limiter"
 	"github.com/gjj2828/TinyProxyAPI/matcher"
+	"github.com/gjj2828/TinyProxyAPI/routing"
 )
 
 func TestProxyHandler_ServeHTTP(t *testing.T) {
+	log.SetOutput(io.Discard)
+	defer log.SetOutput(io.Discard)
+
 	cfg := &config.Config{
 		Default:     config.DefaultConfig{Platform: "nonexistent"},
 		AllowedKeys: []string{"valid-key-001", "valid-key-002"},
@@ -91,6 +96,9 @@ func TestProxyHandler_ServeHTTP(t *testing.T) {
 }
 
 func TestProxyHandler_ListModels(t *testing.T) {
+	log.SetOutput(io.Discard)
+	defer log.SetOutput(io.Discard)
+
 	cfg := &config.Config{
 		AllowedKeys: []string{"valid-key-001"},
 		Platforms: map[string]config.Platform{
@@ -278,6 +286,9 @@ func TestProxyHandler_ProtocolRouting(t *testing.T) {
 // TestProxyHandler_EndpointRouting 验证端点分发：不支持的端点返回 404，
 // 新端点上的鉴权失败返回 401、未知模型返回 404。
 func TestProxyHandler_EndpointRouting(t *testing.T) {
+	log.SetOutput(io.Discard)
+	defer log.SetOutput(io.Discard)
+
 	cfg := &config.Config{
 		AllowedKeys: []string{"client-key"},
 		Platforms: map[string]config.Platform{
@@ -322,6 +333,9 @@ func TestProxyHandler_EndpointRouting(t *testing.T) {
 // 非 POST 方法与路径变体必须 404、缺 model 必须 404 且不落到上游、
 // 双凭证头时白名单以 Authorization 为准且客户端 x-api-key 不泄露给上游。
 func TestProxyHandler_TokenEndpointGuards(t *testing.T) {
+	log.SetOutput(io.Discard)
+	defer log.SetOutput(io.Discard)
+
 	type captured struct {
 		path          string
 		authorization string
@@ -641,7 +655,7 @@ func newQuotaTestHandler(t *testing.T, upstreamStatus int, build func(baseURL st
 }
 
 // TestProxyHandler_LocalRoutingErrorDoesNotConsumeQuota 验证本地直接失败的 404
-//（模型未配置 / 平台不存在）不消耗配额：请求根本没发往上游，
+// （模型未配置 / 平台不存在）不消耗配额：请求根本没发往上游，
 // 也就没有理由占掉一个 RPM 名额。
 func TestProxyHandler_LocalRoutingErrorDoesNotConsumeQuota(t *testing.T) {
 	log.SetOutput(io.Discard)
@@ -949,6 +963,51 @@ func TestProxyHandler_UnlimitedPlatformDoesNotAcquireSlot(t *testing.T) {
 	}
 }
 
+// fakeLimiter 是 handler 内部 rateLimiter 接口的假实现，
+// 注入指定错误或取消，用于验证限流错误路径。
+type fakeLimiter struct {
+	err        error
+	acquires   int
+	platformID string
+	rpm        int
+}
+
+func (f *fakeLimiter) Acquire(ctx context.Context, platformID string, rpm int) (limiter.Result, error) {
+	f.acquires++
+	f.platformID = platformID
+	f.rpm = rpm
+	if f.err != nil {
+		return limiter.Result{}, f.err
+	}
+	return limiter.Result{}, nil
+}
+
+func (f *fakeLimiter) Stats(platformID string) (int, int) {
+	return 0, 0
+}
+
+// recordingWriter 在 httptest.ResponseRecorder 外面套一层，
+// 记录 handler 是否**显式**写过响应头或正文（区分于 Go server 的隐式空响应）。
+type recordingWriter struct {
+	*httptest.ResponseRecorder
+	headerWritten bool
+	bodyWritten   bool
+}
+
+func (w *recordingWriter) WriteHeader(statusCode int) {
+	w.headerWritten = true
+	w.ResponseRecorder.WriteHeader(statusCode)
+}
+
+func (w *recordingWriter) Write(p []byte) (int, error) {
+	w.bodyWritten = true
+	return w.ResponseRecorder.Write(p)
+}
+
+func (w *recordingWriter) wroteAnything() bool {
+	return w.headerWritten || w.bodyWritten
+}
+
 // waitForQueue 等待 handler 内部出现排队（通过注册表的队列长度观察）。
 func waitForQueue(t *testing.T, h *ProxyHandler) {
 	t.Helper()
@@ -1059,6 +1118,9 @@ func TestProxyHandlerRoundRobinAcrossPlatforms(t *testing.T) {
 // TestProxyHandlerNoRetryAfterUpstreamFailure 验证零重试：A 返回 500 时
 // 响应仍为 500，B 的命中数为 0（不做故障转移）。
 func TestProxyHandlerNoRetryAfterUpstreamFailure(t *testing.T) {
+	log.SetOutput(io.Discard)
+	defer log.SetOutput(io.Discard)
+
 	rec := &hitRecorder{}
 	a := newUpstream(t, "A", rec, http.StatusInternalServerError)
 	b := newUpstream(t, "B", rec, http.StatusOK)
@@ -1088,6 +1150,9 @@ func TestProxyHandlerNoRetryAfterUpstreamFailure(t *testing.T) {
 // TestProxyHandlerConnectionFailureDoesNotFailOver 验证零重试：A 不可连接时
 // 响应为 502，B 的命中数为 0。
 func TestProxyHandlerConnectionFailureDoesNotFailOver(t *testing.T) {
+	log.SetOutput(io.Discard)
+	defer log.SetOutput(io.Discard)
+
 	rec := &hitRecorder{}
 	// A 不可连接：用已关闭的上游地址
 	dead := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
@@ -1111,6 +1176,9 @@ func TestProxyHandlerConnectionFailureDoesNotFailOver(t *testing.T) {
 // TestProxyHandlerAuthFailureDoesNotAdvanceRotation 验证 401 不推进轮询位置：
 // 错误 Key 请求返回 401 后，正确 Key 的请求仍走候选列表第一个 platform。
 func TestProxyHandlerAuthFailureDoesNotAdvanceRotation(t *testing.T) {
+	log.SetOutput(io.Discard)
+	defer log.SetOutput(io.Discard)
+
 	rec := &hitRecorder{}
 	a := newUpstream(t, "A", rec, http.StatusOK)
 	b := newUpstream(t, "B", rec, http.StatusOK)
@@ -1137,6 +1205,9 @@ func TestProxyHandlerAuthFailureDoesNotAdvanceRotation(t *testing.T) {
 // 本地 404 且轮询位置已推进：候选为 ["missing", "up"] 时，无 Key 返回 401；
 // 正确 Key 返回 404（missing 不在 [platforms]）；再一个正确 Key 请求命中 up。
 func TestProxyHandlerMissingPlatformAfterAuthAdvancesRotation(t *testing.T) {
+	log.SetOutput(io.Discard)
+	defer log.SetOutput(io.Discard)
+
 	rec := &hitRecorder{}
 	up := newUpstream(t, "up", rec, http.StatusOK)
 	cfg := rrConfig(map[string]config.Platform{
@@ -1322,5 +1393,336 @@ func TestNewProxyHandlerNilLimiterStaysNil(t *testing.T) {
 	}
 	if got := rec.snapshot(); !slices.Equal(got, []string{"up"}) {
 		t.Errorf("上游应收到 1 个请求，实际 %v", got)
+	}
+}
+
+// TestProxyHandlerLogsAllNon2xxResponses 验证本地 400/401/404 与上游 429/500
+// 的每次最终非 2xx 响应各产生一行失败日志，且行内包含协议、模型、platform 与状态码。
+func TestProxyHandlerLogsAllNon2xxResponses(t *testing.T) {
+	buf, restore := captureLog(t)
+	defer restore()
+
+	// 不配 [default].platform：未配置的模型直接 404（否则落到默认平台 up → 429）
+	h, _ := newQuotaTestHandler(t, http.StatusTooManyRequests, func(baseURL string) *config.Config {
+		return &config.Config{
+			AllowedKeys: []string{"client-key"},
+			Platforms: map[string]config.Platform{
+				"up": {BaseURL: baseURL, APIKey: "sk-upstream", RPM: 60},
+			},
+			Models: map[string][]string{"m": {"up"}},
+		}
+	})
+
+	// 本地 400：body 解析失败
+	bad := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(`{invalid json`))
+	bad.Header.Set("Authorization", "Bearer client-key")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, bad)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("期望 400，实际 %d", w.Code)
+	}
+
+	// 本地 401：缺 key
+	noauth := newAuthorizedRequest("/v1/chat/completions", "m")
+	noauth.Header.Del("Authorization")
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, noauth)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("期望 401，实际 %d", w.Code)
+	}
+
+	// 本地 404：模型未配置
+	w = rrPost(t, h, "/v1/chat/completions", "not-configured", "client-key")
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("期望 404，实际 %d", w.Code)
+	}
+
+	// 上游 429
+	w = rrPost(t, h, "/v1/chat/completions", "m", "client-key")
+	if w.Code != http.StatusTooManyRequests {
+		t.Fatalf("上游 429 应原样透传，实际 %d", w.Code)
+	}
+
+	// 上游 500（换一个新 handler，上游状态改为 500）
+	h500, _ := newQuotaTestHandler(t, http.StatusInternalServerError, func(baseURL string) *config.Config {
+		return &config.Config{
+			AllowedKeys: []string{"client-key"},
+			Platforms: map[string]config.Platform{
+				"up": {BaseURL: baseURL, APIKey: "sk-upstream", RPM: 60},
+			},
+			Models: map[string][]string{"m": {"up"}},
+		}
+	})
+	w = rrPost(t, h500, "/v1/chat/completions", "m", "client-key")
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("上游 500 应原样透传，实际 %d", w.Code)
+	}
+
+	out := buf.String()
+	if n := strings.Count(out, "proxy request failed"); n != 5 {
+		t.Fatalf("应产生 5 行失败日志，实际 %d 行:\n%s", n, out)
+	}
+	for _, want := range []string{
+		"protocol=openai model=m platform=up status=429",
+		"protocol=openai model=m platform=up status=500",
+		"status=400", "status=401", "status=404",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("失败日志应包含 %q，实际:\n%s", want, out)
+		}
+	}
+}
+
+// TestProxyHandlerDoesNotLogSuccessfulResponse 验证 200 响应不产生失败日志。
+func TestProxyHandlerDoesNotLogSuccessfulResponse(t *testing.T) {
+	buf, restore := captureLog(t)
+	defer restore()
+
+	h, _ := newQuotaTestHandler(t, http.StatusOK, func(baseURL string) *config.Config {
+		return &config.Config{
+			AllowedKeys: []string{"client-key"},
+			Platforms: map[string]config.Platform{
+				"up": {BaseURL: baseURL, APIKey: "sk-upstream", RPM: 60},
+			},
+			Models: map[string][]string{"m": {"up"}},
+		}
+	})
+
+	w := rrPost(t, h, "/v1/chat/completions", "m", "client-key")
+	if w.Code != http.StatusOK {
+		t.Fatalf("期望 200，实际 %d", w.Code)
+	}
+	if n := strings.Count(buf.String(), "proxy request failed"); n != 0 {
+		t.Errorf("200 响应不应产生失败日志，实际 %d 行:\n%s", n, buf.String())
+	}
+}
+
+// TestProxyHandlerLogsTransportErrorWithPlatform 验证上游连接失败时
+// 响应为 502，失败日志包含底层错误与 platform ID。
+func TestProxyHandlerLogsTransportErrorWithPlatform(t *testing.T) {
+	buf, restore := captureLog(t)
+	defer restore()
+
+	dead := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	deadURL := dead.URL
+	dead.Close()
+
+	cfg := rrConfig(map[string]config.Platform{
+		"up": {BaseURL: deadURL, APIKey: "sk-up"},
+	}, map[string][]string{"m": {"up"}})
+	h := NewProxyHandler(matcher.NewMatcher(cfg), nil, nil)
+
+	w := rrPost(t, h, "/v1/chat/completions", "m", "client-key")
+	if w.Code != http.StatusBadGateway {
+		t.Fatalf("连接失败应返回 502，实际 %d", w.Code)
+	}
+	out := buf.String()
+	if !strings.Contains(out, "proxy request failed") {
+		t.Fatalf("连接失败应产生失败日志，实际：%s", out)
+	}
+	if !strings.Contains(out, "status=502") {
+		t.Errorf("失败日志应包含 status=502，实际：%s", out)
+	}
+	if !strings.Contains(out, "platform=up") {
+		t.Errorf("失败日志应包含 platform=up，实际：%s", out)
+	}
+	if !strings.Contains(out, "error=") {
+		t.Errorf("失败日志应包含底层 error=，实际：%s", out)
+	}
+}
+
+// TestProxyHandlerLogsStreamingErrorWithPlatform 验证上游先发送 200 响应头
+// 和部分正文再中断连接时，ReverseProxy.ErrorLog 输出带 protocol/model/platform
+// 前缀的上游错误日志；客户端拿到的是已发出去的部分正文（无法改写状态码），
+// 且不得触发重试。
+func TestProxyHandlerLogsStreamingErrorWithPlatform(t *testing.T) {
+	buf, restore := captureLog(t)
+	defer restore()
+
+	var hits int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			http.Error(w, "cannot hijack", http.StatusInternalServerError)
+			return
+		}
+		conn, rw, err := hj.Hijack()
+		if err != nil {
+			http.Error(w, "hijack failed", http.StatusInternalServerError)
+			return
+		}
+		defer conn.Close()
+		// 手写 200 响应头与一段 chunked 正文后**不补结尾 chunk** 就断开：
+		// 客户端（代理的 transport）读到 200 头 + 部分正文后遭遇 unexpected EOF，
+		// 模拟流式响应中途断开的真实形态。
+		_, _ = rw.Write([]byte("HTTP/1.1 200 OK\r\n" +
+			"Content-Type: application/x-ndjson\r\n" +
+			"Transfer-Encoding: chunked\r\n\r\n" +
+			"0e\r\ndata: partial\n\r\n"))
+		_ = rw.Flush()
+		time.Sleep(50 * time.Millisecond) // 确保数据先于连接关闭到达对端
+		conn.Close()
+	}))
+	defer upstream.Close()
+
+	cfg := rrConfig(map[string]config.Platform{
+		"up": {BaseURL: upstream.URL, APIKey: "sk-up"},
+	}, map[string][]string{"m": {"up"}})
+	h := NewProxyHandler(matcher.NewMatcher(cfg), nil, nil)
+
+	w := rrPost(t, h, "/v1/chat/completions", "m", "client-key")
+	if w.Code != http.StatusOK {
+		t.Fatalf("上游已发 200 响应头，客户端仍应看到 200，实际 %d", w.Code)
+	}
+
+	out := buf.String()
+	if !strings.Contains(out, "proxy upstream error") {
+		t.Fatalf("流式中断应经 ErrorLog 输出 'proxy upstream error'，实际：%s", out)
+	}
+	if !strings.Contains(out, "model=m") || !strings.Contains(out, "platform=up") {
+		t.Errorf("ErrorLog 前缀应包含 model 与 platform，实际：%s", out)
+	}
+	if n := atomic.LoadInt32(&hits); n != 1 {
+		t.Errorf("不得触发重试，上游应只收到 1 个请求，实际 %d", n)
+	}
+}
+
+// TestProxyHandlerLogsUnknownPath 验证未知路径的 404 也产生失败日志，
+// 字段为 protocol=- model=- platform=- status=404。
+func TestProxyHandlerLogsUnknownPath(t *testing.T) {
+	buf, restore := captureLog(t)
+	defer restore()
+
+	h := NewProxyHandler(matcher.NewMatcher(rrConfig(nil, nil)), nil, nil)
+
+	w := rrPost(t, h, "/v1/embeddings", "m", "client-key")
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("未知路径应返回 404，实际 %d", w.Code)
+	}
+	out := buf.String()
+	if !strings.Contains(out, "proxy request failed: protocol=- model=- platform=- status=404") {
+		t.Errorf("未知路径的 404 日志应为 protocol=- model=- platform=- status=404，实际：%s", out)
+	}
+}
+
+// TestProxyHandlerLimiterErrorReturns503AndLogs 验证限流器返回非取消类错误时，
+// 响应为 503 + OpenAI 风格错误体，失败日志包含 status=503 与 error="boom"，
+// 且不得留下空 200。
+func TestProxyHandlerLimiterErrorReturns503AndLogs(t *testing.T) {
+	buf, restore := captureLog(t)
+	defer restore()
+
+	up := newUpstream(t, "up", &hitRecorder{}, http.StatusOK)
+	fake := &fakeLimiter{err: errors.New("boom")}
+	cfg := rrConfig(map[string]config.Platform{
+		"up": {BaseURL: up.URL, APIKey: "sk-up", RPM: 1},
+	}, map[string][]string{"m": {"up"}})
+	h := &ProxyHandler{limiters: fake, rotator: routing.NewRegistry()}
+	h.matcher.Store(matcher.NewMatcher(cfg))
+
+	w := rrPost(t, h, "/v1/chat/completions", "m", "client-key")
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("限流器错误应返回 503，实际 %d", w.Code)
+	}
+	body := w.Body.String()
+	if !strings.Contains(body, "boom") {
+		t.Errorf("503 响应体应为 OpenAI 风格错误且包含 boom，实际：%s", body)
+	}
+	if !strings.Contains(body, "\"error\"") {
+		t.Errorf("503 响应体应为 OpenAI 风格 {\"error\":{...}}，实际：%s", body)
+	}
+	out := buf.String()
+	if !strings.Contains(out, "proxy request failed") {
+		t.Fatalf("503 应产生失败日志，实际：%s", out)
+	}
+	if !strings.Contains(out, "status=503") {
+		t.Errorf("失败日志应包含 status=503，实际：%s", out)
+	}
+	if !strings.Contains(out, "error=\"boom\"") {
+		t.Errorf("失败日志应包含 error=\"boom\"，实际：%s", out)
+	}
+	if fake.acquires != 1 || fake.platformID != "up" || fake.rpm != 1 {
+		t.Errorf("限流器 Acquire 参数应为 (up, 1)，实际 (%s, %d) 共 %d 次", fake.platformID, fake.rpm, fake.acquires)
+	}
+}
+
+// TestProxyHandlerLimiterCancellationDoesNotWriteFailureResponse 验证限流器
+// 返回 context.Canceled（客户端排队期间断开）时：handler 不做任何显式响应写入
+// （不写 HTTP 响应，Go server 的隐式空响应不在本测试范围内），只记录一条
+// 包含 canceled 的取消事件，不产生 proxy request failed 失败行。
+func TestProxyHandlerLimiterCancellationDoesNotWriteFailureResponse(t *testing.T) {
+	buf, restore := captureLog(t)
+	defer restore()
+
+	up := newUpstream(t, "up", &hitRecorder{}, http.StatusOK)
+	fake := &fakeLimiter{err: context.Canceled}
+	cfg := rrConfig(map[string]config.Platform{
+		"up": {BaseURL: up.URL, APIKey: "sk-up", RPM: 1},
+	}, map[string][]string{"m": {"up"}})
+	h := &ProxyHandler{limiters: fake, rotator: routing.NewRegistry()}
+	h.matcher.Store(matcher.NewMatcher(cfg))
+
+	rec := &recordingWriter{ResponseRecorder: httptest.NewRecorder()}
+	req := newAuthorizedRequest("/v1/chat/completions", "m")
+	h.ServeHTTP(rec, req)
+
+	if rec.wroteAnything() {
+		t.Errorf("取消时 handler 不应写任何 HTTP 响应（显式 WriteHeader/Write 均不得发生），实际：header=%v body=%q",
+			rec.headerWritten, rec.ResponseRecorder.Body.String())
+	}
+	out := buf.String()
+	if n := strings.Count(out, "canceled"); n != 1 {
+		t.Errorf("应记录一条包含 canceled 的取消事件（共 1 处），实际 %d 处：%s", n, out)
+	}
+	if strings.Contains(out, "proxy request failed") {
+		t.Errorf("取消不得产生 proxy request failed 失败行，实际：%s", out)
+	}
+}
+
+// TestProxyHandlerListModelsJoinsPlatformIDs 验证多平台模型的 owned_by
+// 是全部候选平台 ID 的逗号连接，单平台模型不变。
+func TestProxyHandlerListModelsJoinsPlatformIDs(t *testing.T) {
+	cfg := &config.Config{
+		AllowedKeys: []string{"client-key"},
+		Platforms: map[string]config.Platform{
+			"agnes":    {BaseURL: "https://api.agnes.example", APIKey: "sk-1"},
+			"agnes-01": {BaseURL: "https://api01.agnes.example", APIKey: "sk-2"},
+			"agnes-02": {BaseURL: "https://api02.agnes.example", APIKey: "sk-3"},
+			"single":   {BaseURL: "https://api.single.example", APIKey: "sk-4"},
+		},
+		Models: map[string][]string{
+			"agnes-large": {"agnes", "agnes-01", "agnes-02"},
+			"agnes-solo":  {"single"},
+		},
+	}
+	h := NewProxyHandler(matcher.NewMatcher(cfg), nil, nil)
+
+	req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	req.Header.Set("Authorization", "Bearer client-key")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("期望 200，实际 %d", w.Code)
+	}
+
+	var resp struct {
+		Data []struct {
+			ID      string `json:"id"`
+			OwnedBy string `json:"owned_by"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+		t.Fatalf("响应解码失败：%v", err)
+	}
+	owned := map[string]string{}
+	for _, m := range resp.Data {
+		owned[m.ID] = m.OwnedBy
+	}
+	if got := owned["agnes-large"]; got != "agnes,agnes-01,agnes-02" {
+		t.Errorf("多平台模型 owned_by 应为 agnes,agnes-01,agnes-02，实际 %q", got)
+	}
+	if got := owned["agnes-solo"]; got != "single" {
+		t.Errorf("单平台模型 owned_by 应不变，实际 %q", got)
 	}
 }

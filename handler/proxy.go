@@ -34,11 +34,11 @@ const defaultAnthropicVersion = "2023-06-01"
 // 客户端调哪个端点，就以哪种协议透传到上游同名端点。
 // key 与服务端精确路径相等，不做前缀或正则匹配。
 var endpointProtocol = map[string]string{
-	"/v1/responses":               protocolResponses,
-	"/v1/responses/input_tokens":  protocolResponses, // Responses 系列的 token 计数
-	"/v1/chat/completions":        protocolOpenAI,
-	"/v1/messages":                protocolAnthropic,
-	"/v1/messages/count_tokens":   protocolAnthropic, // Messages 系列的 token 计数
+	"/v1/responses":              protocolResponses,
+	"/v1/responses/input_tokens": protocolResponses, // Responses 系列的 token 计数
+	"/v1/chat/completions":       protocolOpenAI,
+	"/v1/messages":               protocolAnthropic,
+	"/v1/messages/count_tokens":  protocolAnthropic, // Messages 系列的 token 计数
 }
 
 // rateLimiter 是 handler 对平台级限流器需要的最小能力集合：申请槽位 + 观察配额。
@@ -92,24 +92,32 @@ func (h *ProxyHandler) currentMatcher() *matcher.Matcher {
 }
 
 func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// 每个请求先固定响应元数据的初始值：协议/模型/平台未知时为 -，
+	// 后续路径按需覆盖；请求结束时统一输出一行失败日志（2xx 静默）。
+	outcome := &requestOutcome{protocol: "-", model: "-", platformID: "-"}
+	sw := &statusWriter{ResponseWriter: w, outcome: outcome}
+	defer logRequestFailure(outcome)
+
 	// Handle GET /v1/models
 	if r.Method == http.MethodGet && r.URL.Path == "/v1/models" {
-		h.handleListModels(w, r)
+		h.handleListModels(sw, r)
 		return
 	}
 
 	// 按端点确定协议，仅处理已支持协议的 POST 请求
 	protocol, supported := endpointProtocol[r.URL.Path]
 	if r.Method != http.MethodPost || !supported {
-		http.NotFound(w, r)
+		http.NotFound(sw, r)
 		return
 	}
+	// 已支持端点：记下协议，供请求结束时的失败日志使用。
+	outcome.protocol = protocol
 
 	// 读取 body 一次，后面需要复用
 	bodyBytes, err := io.ReadAll(r.Body)
 	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		json.NewEncoder(w).Encode(map[string]interface{}{
+		sw.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(sw).Encode(map[string]interface{}{
 			"error": map[string]string{
 				"message": "failed to read request body",
 				"type":    "invalid_request_error",
@@ -123,14 +131,18 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		Model string `json:"model"`
 	}
 	if err := json.Unmarshal(bodyBytes, &reqBody); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		json.NewEncoder(w).Encode(map[string]interface{}{
+		sw.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(sw).Encode(map[string]interface{}{
 			"error": map[string]string{
 				"message": "invalid request body",
 				"type":    "invalid_request_error",
 			},
 		})
 		return
+	}
+	// 记下模型名（解析成功；空 model 保持 - 占位）。
+	if reqBody.Model != "" {
+		outcome.model = reqBody.Model
 	}
 
 	// 恢复 body 给后续 ReverseProxy 使用
@@ -144,8 +156,8 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// 模型既无映射也无默认平台：本地 404（Match 现在只返回这一种错误，
 		// 不需要再按错误类型分支）。
 		// 此 404 发生在鉴权之前：目标都解析不出的请求无需先过白名单。
-		w.WriteHeader(http.StatusNotFound)
-		json.NewEncoder(w).Encode(map[string]interface{}{
+		sw.WriteHeader(http.StatusNotFound)
+		json.NewEncoder(sw).Encode(map[string]interface{}{
 			"error": map[string]string{
 				"message": "model not configured: " + reqBody.Model + " (add it to [models] or set [default].platform)",
 				"type":    "invalid_request_error",
@@ -159,11 +171,11 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// 也不得申请限流槽位——否则一批 401 就能把轮询状态推走。
 	authKey := clientAPIKey(r)
 	if authKey == "" {
-		writeAuthError(w, "missing api key")
+		writeAuthError(sw, "missing api key")
 		return
 	}
 	if !isAllowedKey(m.GetAllowedKeys(), authKey) {
-		writeAuthError(w, "invalid api key")
+		writeAuthError(sw, "invalid api key")
 		return
 	}
 
@@ -180,8 +192,8 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		// 空候选列表不可达（配置解析保证列表非空，无映射时必有默认平台兜底），
 		// 404 纯属防御。
-		w.WriteHeader(http.StatusNotFound)
-		json.NewEncoder(w).Encode(map[string]interface{}{
+		sw.WriteHeader(http.StatusNotFound)
+		json.NewEncoder(sw).Encode(map[string]interface{}{
 			"error": map[string]string{
 				"message": "model not configured: " + reqBody.Model + " (add it to [models] or set [default].platform)",
 				"type":    "invalid_request_error",
@@ -189,13 +201,15 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	// 轮询选中平台：记下 platform ID，供失败日志使用。
+	outcome.platformID = platformID
 
 	// 查平台配置：候选通过鉴权后才查配置；未知 platform 本地 404，
 	// 不访问上游、不申请 RPM 槽位，错误体包含实际的 platform ID。
 	platform, ok := m.Platform(platformID)
 	if !ok {
-		w.WriteHeader(http.StatusNotFound)
-		json.NewEncoder(w).Encode(map[string]interface{}{
+		sw.WriteHeader(http.StatusNotFound)
+		json.NewEncoder(sw).Encode(map[string]interface{}{
 			"error": map[string]string{
 				"message": "platform not found in [platforms]: " + platformID,
 				"type":    "invalid_request_error",
@@ -212,12 +226,25 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if h.limiters != nil && platform.RPM > 0 {
 		result, err := h.limiters.Acquire(r.Context(), platform.ID, platform.RPM)
 		if err != nil {
-			if !errors.Is(err, context.Canceled) {
-				// 客户端断开以外的错误不应被静默吞掉，否则请求会「消失」，
-				// 客户端拿到空的 200 而排障毫无线索。
-				log.Printf("platform %s rate limiter error: %v", platform.ID, err)
+			if errors.Is(err, context.Canceled) {
+				// 客户端在排队期间断开：不写任何 HTTP 响应（Go server 的
+				// 隐式空响应由 server 兜底），只记录一条取消事件。
+				// 此时 outcome 仍是 200 占位，defer 的 logRequestFailure 静默。
+				log.Printf("platform %s rate limiter canceled: client disconnected while waiting for slot", platform.ID)
+				return
 			}
-			// 客户端在排队期间断开，响应已经无处可去，直接结束。
+			// 客户端断开以外的错误不应被静默吞掉，否则请求会「消失」，
+			// 客户端拿到空的 200 而排障毫无线索：回 503 + OpenAI 风格错误体，
+			// 失败日志（defer）带 status=503 与底层错误。
+			outcome.err = err
+			log.Printf("platform %s rate limiter error: %v", platform.ID, err)
+			sw.WriteHeader(http.StatusServiceUnavailable)
+			json.NewEncoder(sw).Encode(map[string]interface{}{
+				"error": map[string]string{
+					"message": "platform rate limiter error: " + err.Error(),
+					"type":    "api_error",
+				},
+			})
 			return
 		}
 		if result.Waited {
@@ -251,7 +278,22 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	proxy.ServeHTTP(w, r)
+	// 自定义 ErrorHandler：只记录 outcome.err 并写 502，不重复输出日志
+	// （失败日志统一由请求结束时的 logRequestFailure 输出；连接失败此时
+	// 尚未写任何响应头，502 是最终状态码）。
+	proxy.ErrorHandler = func(rw http.ResponseWriter, _ *http.Request, err error) {
+		outcome.err = err
+		rw.WriteHeader(http.StatusBadGateway)
+	}
+	// 流式响应中途断开等无法再改写状态码的错误（响应头已发 200 后，
+	// 状态码定格，失败日志走不了 logRequestFailure）由 ReverseProxy.ErrorLog
+	// 捕获：前缀带 protocol/model/platform，logger 复用标准库 log 的现有
+	// 输出出口（log.Writer/log.Flags，main.go 已把 log 接到日志文件）。
+	proxy.ErrorLog = log.New(log.Writer(),
+		"proxy upstream error: protocol="+outcome.protocol+" model="+outcome.model+" platform="+outcome.platformID+" ",
+		log.Flags())
+
+	proxy.ServeHTTP(sw, r)
 }
 
 // handleListModels 处理 GET /v1/models 请求，返回 OpenAI 兼容的模型列表
