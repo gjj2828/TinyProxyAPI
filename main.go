@@ -15,6 +15,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/gjj2828/TinyProxyAPI/autostart"
 	"github.com/gjj2828/TinyProxyAPI/config"
 	"github.com/gjj2828/TinyProxyAPI/handler"
 	"github.com/gjj2828/TinyProxyAPI/limiter"
@@ -49,6 +50,8 @@ var (
 	// 存成包级变量：托盘菜单的勾选状态同步点分布在多个包级函数里
 	// （toggleLogWindow / activateLogWindow 等），它们需要读开关状态。
 	rec *requestlog.Recorder
+	// autostartCmd 是本实例应写入 Run 键的命令行（exe 路径 + config 路径）。
+	autostartCmd string
 )
 
 // requestLogEnabled 返回请求日志记录器的开启状态。
@@ -327,6 +330,46 @@ func main() {
 	log.SetOutput(sink)
 	log.SetFlags(log.LstdFlags)
 
+	// 监听地址在启动时确定一次：热重载只改 matcher 与限流上限，不改监听地址。
+	addr := conf.Server.Addr
+	// 端口冲突必须在创建托盘之前暴露：否则第二个实例会留下托盘图标，
+	// 看起来在跑其实没监听（spec §5.5）。
+	ln, err := listenOrError(addr)
+	if err != nil {
+		msg := fmt.Sprintf("端口 %s 已被占用，程序可能已经在运行", addr)
+		log.Printf("server error: %s", msg)
+		showError("启动失败", msg)
+		_ = sink.Close()
+		if logWin != nil {
+			logWin.Hide()
+		}
+		os.Exit(1)
+	}
+
+	// 开机自启：先算本实例的参与方式，再读注册表初值并做一次自愈校正。
+	//
+	// 顺序有意为之：这一段必须早于创建托盘——菜单项的勾选初值与置灰状态
+	// 都要在托盘建好前定下来。
+	autostartPlan := resolveAutostartPlan(os.Getenv(envHomeDir), os.Getenv(envAutostartName))
+	var autostartEnabled bool
+	if !autostartPlan.participate {
+		// 隔离实例：完全不碰注册表，菜单项置灰。
+		log.Printf("info: %s", autostartPlan.reason)
+	} else {
+		autostart.SetValueName(autostartPlan.valueName)
+		exePath, exeErr := os.Executable()
+		if exeErr != nil {
+			log.Printf("warn: 获取当前程序路径失败，开机自启不可用: %v", exeErr)
+		} else {
+			autostartCmd = autostart.Command(exePath, configPath)
+			enabled, initErr := initAutostart(registryAutostart{}, autostartCmd)
+			if initErr != nil {
+				log.Printf("warn: 读取开机自启状态失败: %v", initErr)
+			}
+			autostartEnabled = enabled
+		}
+	}
+
 	// 创建托盘；菜单在 NewTray 内部一次性构建，编排逻辑全部在本文件
 	tr, err = tray.NewTray(app, tray.Handlers{
 		OnOpenConfig: func() {
@@ -346,6 +389,25 @@ func main() {
 			enabled := toggleRequestLog(rec, reqLogPathErr, warnRequestLog)
 			tr.SyncMenuState(logWin.IsVisible(), st.ShowLogOnStartup, enabled)
 		},
+		// 「开机自启动」：勾选即写注册表，取消勾选即删注册表值。
+		// 写失败只降级告警（warn 一行），勾选框回滚到实际状态。
+		OnToggleAutostart: func(want bool) {
+			// 不参与的实例直接忽略（菜单项本就是灰的，这里是第二道保险）。
+			// autostartCmd 为空说明取不到 exe 路径：此时若继续写，空串会被
+			// 当成「删除」——那会把用户已有的自启项删掉，必须挡住。
+			if !autostartPlan.participate || autostartCmd == "" {
+				return
+			}
+			enabled, toggleErr := setAutostart(registryAutostart{}, want, autostartCmd, autostartEnabled)
+			if toggleErr != nil {
+				log.Printf("warn: 开机自启动切换失败: %v", toggleErr)
+			}
+			autostartEnabled = enabled
+			tr.SyncAutostartState(enabled)
+		},
+		// 隔离实例（设了 TINYPROXYAPI_HOME 且没指定自启值名）不参与开机自启：
+		// 菜单项置灰不可点。
+		AutostartDisabled: !autostartPlan.participate,
 		OnExit: func() {
 			if tr != nil {
 				tr.Destroy()
@@ -367,6 +429,9 @@ func main() {
 		return
 	}
 	tr.SetTooltip("TinyProxyAPI")
+
+	// 「开机自启动」的勾选初值 = 注册表里的实际状态。
+	tr.SyncAutostartState(autostartEnabled)
 
 	// 建立初始勾选状态（NewTray 拿不到状态值，故在此设定一次）
 	tr.SyncMenuState(logWin.IsVisible(), st.ShowLogOnStartup, requestLogEnabled())
@@ -398,13 +463,9 @@ func main() {
 	// matcher，中间隔一层包装不影响它。
 	srv := rec.Middleware(h)
 
-	// 监听地址在启动时确定一次：热重载只改 matcher 与限流上限，不改监听地址。
-	// 这里先把地址取到局部变量，避免 goroutine 再去读全局 conf
-	// （与热重载 goroutine 对全局变量的写入构成数据竞争）。
-	addr := conf.Server.Addr
 	go func() {
 		log.Printf("server listening on %s", addr)
-		if err := http.ListenAndServe(addr, srv); err != nil {
+		if err := http.Serve(ln, srv); err != nil {
 			log.Printf("server error: %v", err)
 		}
 	}()
