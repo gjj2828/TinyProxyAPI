@@ -189,7 +189,10 @@ go http.ListenAndServe(addr, srv)
   - `Current() (string, error)`：读 Run 里的当前值，未启用时返回空串；
   - `Enabled() (bool, error)`：值是否存在；
   - `Set(cmd string) error`：写入指定命令（禁用时传空串表示删除，删除幂等：键/值不存在时视为成功；键不存在时 `Enabled` 返回 `false, nil` 而不是错误）；
-  - `Repair(cmd string) (bool, error)`：按 §5.6 的规则判断是否需要改写，需要则写回并返回 `true`。
+  - `Repair(cmd string) (RepairStatus, error)`：按 §5.6 的规则判断是否需要改写，并返回三态结果，让调用方能分别记日志：
+    - `RepairNotNeeded`：注册表里没有该值（未启用）或已经指向当前 exe —— 不动；
+    - `RepairRepaired`：旧目标 exe 已不存在（真·失效）—— 已按 `cmd` 改写；
+    - `RepairKept`：旧目标 exe 仍存在但不是当前 exe —— **故意不改写**，避免劫持开发产物。
   - 包**不自己读环境变量**：包只管注册表读写，不知道「本实例是谁」。是否参与开机自启、用哪个值名，由 `main` 按 §5.7 的表算好后通过参数/字段传进来。
 - **注册表的键路径与值名都做成包内可注入的变量**（未导出，默认值是真实的 Run 键与 `TinyProxyAPI`）。单测时注入自建子键（如 `Software\TinyProxyAPI-Test\<随机>`）与测试值名，在那里做读写断言，**完全不碰用户真实的 Run 键**——避免测试期间在任务管理器「启动」标签页里出现残留项，也避免测试崩溃后留下一个开机时会去执行的不存在 exe。
 - 单测覆盖：
