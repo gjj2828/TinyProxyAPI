@@ -253,6 +253,7 @@ After startup, an icon appears in the system tray. Right-click menu provides:
 | Show Log | Check to show the log viewer window |
 | Show log on startup | Check to auto-show log window on next startup |
 | 记录请求到文件 | Check to append received client requests to `requests.log` (off by default, state not remembered) |
+| 开机自启动 | Check to start automatically after Windows sign-in (state lives in the Windows registry, off by default) |
 | Open Config File | Opens `config.toml` using the associated system editor (fallback to Notepad) |
 | Exit | Close the program |
 
@@ -279,6 +280,39 @@ The log window displays server startup messages, configuration reloads, and runt
 The "Show log on startup" setting is **not managed by `config.toml`**, but controlled via the tray menu and saved in `~/.tinyproxyapi/state.json` in the user's home directory, defaulting to show on startup.
 
 `config.toml` is always read-only — the program never writes back to it, your comments and formatting are preserved.
+
+### Start on boot
+
+Checking 「开机自启动」 in the tray menu registers the program in the current
+user's Windows startup items, so it runs in the background automatically at the
+next Windows sign-in, without having to double-click the exe by hand.
+
+- The switch state is stored in the registry only; the program **never writes** to `config.toml`.
+- Registry location: `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run`,
+  value name `TinyProxyAPI`, whose content is the quoted absolute path of the exe.
+- Using `HKEY_CURRENT_USER` (instead of `HKLM`) requires no administrator privileges and the
+  change only affects the current user; you can see it and disable it manually at any time in
+  the "Startup" tab of Task Manager.
+- Unchecking the item deletes the value.
+- If you point `-config` at a config file outside the exe's directory, the startup entry
+  carries a `--config "<config file path>"` argument, so the program still loads the same
+  config at boot.
+- If the exe is moved or renamed, the startup entry is corrected back to the current path
+  automatically on the next run.
+- If the startup entry points at another exe that still exists (for example, one you edited
+  by hand), the program does not rewrite it on its own — it only prints a single line in the
+  log window.
+- If `config.toml` is missing when starting automatically at boot, the program prompts and
+  opens the config file exactly as before.
+
+### Port already in use
+
+At startup the program first binds the listening port from its configuration. If that port
+is already in use (usually because the main instance is still running), it shows a modal
+dialog titled 「启动失败」 (Start failed) reading 「端口 :3178 已被占用，程序可能已经在运行」
+("Port :3178 is already in use; the program may already be running") and **exits**,
+**leaving** no tray icon behind — avoiding the false "icon present but actually not
+listening" running state.
 
 ### Regenerating the Icon
 
