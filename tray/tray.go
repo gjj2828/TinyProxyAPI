@@ -58,7 +58,14 @@ type Handlers struct {
 	// OnToggleRequestLog 是「记录请求到文件」菜单项的回调。
 	// 托盘包不认识文件：打开/关闭文件由 main 包决定，菜单只负责报告点击。
 	OnToggleRequestLog func()
-	OnExit             func()
+	// OnToggleAutostart 是「开机自启动」菜单项的回调。
+	// want 为用户期望的开启状态（true=想开启，false=想关闭）。
+	// 托盘包不碰注册表：写什么、写到哪，由调用方决定。
+	OnToggleAutostart func(want bool)
+	// AutostartDisabled 为 true 时「开机自启动」置灰不可点
+	// （隔离实例且未指定自启值名时用）。
+	AutostartDisabled bool
+	OnExit            func()
 }
 
 type Tray struct {
@@ -68,6 +75,11 @@ type Tray struct {
 	actShowLog    *walk.Action
 	actStartup    *walk.Action
 	actRequestLog *walk.Action
+	actAutostart  *walk.Action
+	// autostartEnabled 是「开机自启动」的镜像状态。
+	// 用它而不是 act.Checked() 判断用户的意图：walk 会自己翻转勾选框，
+	// 且勾选框可能因外部改动（任务管理器里被禁用）而与真实状态不符。
+	autostartEnabled bool
 }
 
 // newRequestLogAction 创建「记录请求到文件」菜单项。
@@ -82,6 +94,37 @@ func newRequestLogAction(h Handlers) *walk.Action {
 		act.Triggered().Attach(h.OnToggleRequestLog)
 	}
 	return act
+}
+
+// buildAutostartAction 创建「开机自启动」菜单项并挂上回调。
+//
+// 文案必须一字不差：用户按这句话找开关。菜单项可勾选，初始为未勾选
+// （初始勾选状态由调用方按注册表的实际状态设定）。
+//
+// 单独抽出来是为了单测能在不建窗口的情况下断言文案与可勾选属性。
+// 回调里读的是托盘内部的镜像状态 t.autostartEnabled，而不是 act.Checked()：
+// walk 会自己翻转勾选框，用它会把「关闭」误判成「开启」。
+func buildAutostartAction(t *Tray, h Handlers) *walk.Action {
+	act := walk.NewAction()
+	act.SetText("开机自启动")
+	act.SetCheckable(true)
+	if h.OnToggleAutostart != nil {
+		act.Triggered().Attach(func() {
+			h.OnToggleAutostart(!t.autostartEnabled)
+		})
+	}
+	return act
+}
+
+// applyAutostartDisabled 按设置置灰「开机自启动」菜单项。
+//
+// 置灰而不是隐藏：文案保持「开机自启动」，用户一眼认得出这个开关存在；
+// 至于为什么灰掉，写在日志窗口里（walk 菜单项没有悬停提示）。
+func applyAutostartDisabled(act *walk.Action, disabled bool) {
+	if act == nil || !disabled {
+		return
+	}
+	_ = act.SetEnabled(false)
 }
 
 func NewTray(app *walk.Application, h Handlers) (*Tray, error) {
@@ -160,6 +203,12 @@ func NewTray(app *walk.Application, h Handlers) (*Tray, error) {
 	actRequestLog := newRequestLogAction(h)
 	t.actRequestLog = actRequestLog
 
+	// 「开机自启动」单独成组：放在日志那组之后、「退出」之前。
+	actAutostart := buildAutostartAction(t, h)
+	t.actAutostart = actAutostart
+	// 隔离实例且未指定自启值名时置灰不可点（spec §5.7）。
+	applyAutostartDisabled(actAutostart, h.AutostartDisabled)
+
 	// "退出"不设 Checkable：它是一次性动作，不该带勾选框
 	actExit := walk.NewAction()
 	actExit.SetText("退出")
@@ -180,6 +229,12 @@ func NewTray(app *walk.Application, h Handlers) (*Tray, error) {
 		return nil, err
 	}
 	if err := menu.Actions().Add(actRequestLog); err != nil {
+		return nil, err
+	}
+	if err := menu.Actions().Add(walk.NewSeparatorAction()); err != nil {
+		return nil, err
+	}
+	if err := menu.Actions().Add(actAutostart); err != nil {
 		return nil, err
 	}
 	if err := menu.Actions().Add(walk.NewSeparatorAction()); err != nil {
@@ -219,6 +274,18 @@ func (t *Tray) SyncMenuState(showLog, startup, requestLog bool) {
 	if t.actRequestLog != nil {
 		t.actRequestLog.SetChecked(requestLog)
 	}
+}
+
+// SyncAutostartState 同步「开机自启动」的勾选状态，并更新镜像状态。
+//
+// 勾选框反映的是「本次启动读到的注册表状态 + 本程序自己切换的结果」：
+// walk 没有「菜单即将展开」事件，无法在每次点开菜单时重读注册表。
+func (t *Tray) SyncAutostartState(checked bool) {
+	if t.actAutostart == nil {
+		return
+	}
+	t.autostartEnabled = checked
+	_ = t.actAutostart.SetChecked(checked)
 }
 
 func (t *Tray) Destroy() {
