@@ -16,7 +16,7 @@ TinyProxyAPI 的核心优势在于**透传**——除了必须替换的 Header �
 ## 特性
 
 - **透传** - 使用 `httputil.ReverseProxy`，Body 原封不动转发，仅替换路由必需的 Header（Host 和 Authorization），不进行任何内容检查或修改
-- **多协议** - 支持 `responses`（`/v1/responses`、`/v1/responses/input_tokens`）、`openai`（`/v1/chat/completions`）、`anthropic`（`/v1/messages`、`/v1/messages/count_tokens`）三种协议端点，请求按原格式透传到上游同名端点
+- **多协议** - 支持 `responses`（`/v1/responses`、`/v1/responses/input_tokens`、`/v1/alpha/search`）、`openai`（`/v1/chat/completions`）、`anthropic`（`/v1/messages`、`/v1/messages/count_tokens`）三种协议端点，请求按原格式透传到上游同名端点
 - **灵活路由** - 模型名全量匹配，通过 TOML 配置；可按协议覆盖，让同一模型在不同协议下走不同平台
 - **平台抽象** - 同一平台的多个模型共享 base_url 和 api_key
 - **平台限流** - 可选为平台配置 `rpm`（每分钟请求数）；超额的请求在代理内部排队，不会返回 429
@@ -26,7 +26,7 @@ TinyProxyAPI 的核心优势在于**透传**——除了必须替换的 Header �
 - **日志窗口** - 可查看程序运行日志，支持启动时自动显示
 - **请求调试记录** - 托盘菜单可开启，把收到的客户端请求（请求头 + 原始请求体）追加写入独立文件，默认关闭且不记住状态
 
-> **已支持五种端点**：`/v1/responses`、`/v1/responses/input_tokens`（OpenAI Responses API，Codex 使用）、`/v1/chat/completions`（OpenAI Chat Completions API）、`/v1/messages`、`/v1/messages/count_tokens`（Anthropic Messages API）。请求按原格式透传到上游同名端点，代理仅替换 Host 与鉴权头（Anthropic 自动使用 `x-api-key`）。
+> **已支持六种端点**：`/v1/responses`、`/v1/responses/input_tokens`（OpenAI Responses API，Codex 使用）、`/v1/alpha/search`（Codex standalone 联网搜索）、`/v1/chat/completions`（OpenAI Chat Completions API）、`/v1/messages`、`/v1/messages/count_tokens`（Anthropic Messages API）。请求按原格式透传到上游同名端点，代理仅替换 Host 与鉴权头（Anthropic 自动使用 `x-api-key`）。
 
 ## 快速开始
 
@@ -61,9 +61,11 @@ platform = "openai"
 ```
 
 > **协议说明**：客户端请求的端点决定协议，并按原格式透传到上游同名端点——
-> `POST /v1/responses`、`POST /v1/responses/input_tokens` → `responses`；`POST /v1/chat/completions` → `openai`；`POST /v1/messages`、`POST /v1/messages/count_tokens` → `anthropic`。
+> `POST /v1/responses`、`POST /v1/responses/input_tokens`、`POST /v1/alpha/search` → `responses`；`POST /v1/chat/completions` → `openai`；`POST /v1/messages`、`POST /v1/messages/count_tokens` → `anthropic`。
 > 路由按「(协议, 模型) → 平台」匹配：先查 `[models.<协议>]`，再查 `[models]`，最后回退 `[default].platform`。
 > 因此同名模型在不同协议下可以指向不同平台。向 Anthropic 上游转发时会自动使用 `x-api-key`（并在缺失时补默认 `anthropic-version`），不会泄露客户端凭证。
+
+> **Codex 内置联网搜索**：`/v1/alpha/search` 是 Codex CLI 新版使用的 standalone 搜索端点，请求体与响应体均原样透传，模型解析沿用 `responses` 段（`[models.responses]` → `[models]` → `[default].platform`）。它要求上游平台本身实现该端点——只支持 `/v1/responses` 的中转站会在这一请求上返回 404，这是上游能力问题，与代理无关。
 
 ### 多平台顺序轮询
 

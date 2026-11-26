@@ -229,6 +229,7 @@ func TestProxyHandler_ProtocolRouting(t *testing.T) {
 		{name: "anthropic", path: "/v1/messages", apiKeyHdr: "client-key", wantAnthropic: true},
 		{name: "anthropic_count_tokens", path: "/v1/messages/count_tokens", apiKeyHdr: "client-key", wantAnthropic: true},
 		{name: "responses_input_tokens", path: "/v1/responses/input_tokens", authHdr: "Bearer client-key"},
+		{name: "alpha_search", path: "/v1/alpha/search", authHdr: "Bearer client-key"},
 		{name: "anthropic_count_tokens_client_version", path: "/v1/messages/count_tokens", apiKeyHdr: "client-key", wantAnthropic: true, clientVersion: "2024-10-22"},
 	}
 
@@ -326,6 +327,131 @@ func TestProxyHandler_EndpointRouting(t *testing.T) {
 	h.ServeHTTP(w, req)
 	if w.Code != http.StatusNotFound {
 		t.Errorf("expected 404 for unknown model on chat endpoint, got %d", w.Code)
+	}
+}
+
+// TestProxyHandler_AlphaSearchPassthrough 验证 Codex standalone 联网搜索端点
+// /v1/alpha/search：按 responses 段解析平台、请求体与响应体原样透传、
+// 客户端凭证不泄露、未知模型与非法方法不落到上游。
+func TestProxyHandler_AlphaSearchPassthrough(t *testing.T) {
+	log.SetOutput(io.Discard)
+	defer log.SetOutput(io.Discard)
+
+	type captured struct {
+		path          string
+		body          string
+		authorization string
+		apiKey        string
+	}
+	hitCh := make(chan captured, 1)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		hitCh <- captured{
+			path:          r.URL.Path,
+			body:          string(raw),
+			authorization: r.Header.Get("Authorization"),
+			apiKey:        r.Header.Get("x-api-key"),
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"encrypted_output":"opaque","output":"search result","results":[{"type":"text_result","url":"https://example.com/news","title":"Example News"}]}`))
+	}))
+	defer upstream.Close()
+
+	drain := func() []captured {
+		var got []captured
+		for {
+			select {
+			case c := <-hitCh:
+				got = append(got, c)
+			default:
+				return got
+			}
+		}
+	}
+
+	cfg := &config.Config{
+		AllowedKeys: []string{"client-key"},
+		Platforms: map[string]config.Platform{
+			"up": {BaseURL: upstream.URL, APIKey: "sk-upstream"},
+		},
+		// 只有 responses 段配了 model-a：alpha/search 归 responses 段才能命中。
+		ModelsByProtocol: map[string]map[string][]string{
+			"responses": {"model-a": {"up"}},
+			"openai":    {"model-b": {"up"}},
+		},
+	}
+	h := NewProxyHandler(matcher.NewMatcher(cfg), nil, nil)
+
+	// 正常请求：请求体与响应体原样透传
+	body := `{"id":"sess-1","model":"model-a","commands":{"search_query":[{"q":"Go 1.25 release"}]},"settings":{"allowed_callers":["direct"],"external_web_access":true}}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/alpha/search", bytes.NewBufferString(body))
+	req.Header.Set("Authorization", "Bearer client-key")
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d (%s)", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), `"output":"search result"`) {
+		t.Errorf("expected upstream response body passed through, got %s", w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "https://example.com/news") {
+		t.Errorf("expected results passed through, got %s", w.Body.String())
+	}
+
+	hits := drain()
+	if len(hits) != 1 {
+		t.Fatalf("expected 1 upstream hit, got %d", len(hits))
+	}
+	if hits[0].path != "/v1/alpha/search" {
+		t.Errorf("expected upstream path /v1/alpha/search, got %s", hits[0].path)
+	}
+	if hits[0].body != body {
+		t.Errorf("expected request body passed through unchanged, got %s", hits[0].body)
+	}
+	if hits[0].authorization != "Bearer sk-upstream" {
+		t.Errorf("expected upstream Authorization 'Bearer sk-upstream', got %q", hits[0].authorization)
+	}
+	if hits[0].apiKey != "" {
+		t.Errorf("expected no x-api-key forwarded, got %q", hits[0].apiKey)
+	}
+
+	// 未知模型 → 404，且不落到上游
+	req = httptest.NewRequest(http.MethodPost, "/v1/alpha/search", bytes.NewBufferString(`{"model":"model-b"}`))
+	req.Header.Set("Authorization", "Bearer client-key")
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusNotFound {
+		t.Errorf("expected 404 for model mapped only in openai segment, got %d (%s)", w.Code, w.Body.String())
+	}
+	if hits := drain(); len(hits) != 0 {
+		t.Errorf("expected no upstream hit for unknown model, got %d", len(hits))
+	}
+
+	// 非 POST → 404，且不落到上游
+	req = httptest.NewRequest(http.MethodGet, "/v1/alpha/search", nil)
+	req.Header.Set("Authorization", "Bearer client-key")
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusNotFound {
+		t.Errorf("expected 404 for GET /v1/alpha/search, got %d", w.Code)
+	}
+	if hits := drain(); len(hits) != 0 {
+		t.Errorf("expected no upstream hit for GET, got %d", len(hits))
+	}
+
+	// 鉴权失败 → 401，且不落到上游
+	req = httptest.NewRequest(http.MethodPost, "/v1/alpha/search", bytes.NewBufferString(`{"model":"model-a"}`))
+	req.Header.Set("Authorization", "Bearer wrong-key")
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusUnauthorized {
+		t.Errorf("expected 401 for wrong key, got %d", w.Code)
+	}
+	if hits := drain(); len(hits) != 0 {
+		t.Errorf("expected no upstream hit for unauthorized request, got %d", len(hits))
 	}
 }
 

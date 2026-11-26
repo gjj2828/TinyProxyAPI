@@ -33,9 +33,12 @@ const defaultAnthropicVersion = "2023-06-01"
 // endpointProtocol 把客户端请求路径映射到协议种类。
 // 客户端调哪个端点，就以哪种协议透传到上游同名端点。
 // key 与服务端精确路径相等，不做前缀或正则匹配。
+// /v1/alpha/search 是 Codex 的 standalone 联网搜索端点，请求体带 model 字段，
+// 与 /v1/responses 同属 responses 族，复用同一套模型映射与轮询。
 var endpointProtocol = map[string]string{
 	"/v1/responses":              protocolResponses,
 	"/v1/responses/input_tokens": protocolResponses, // Responses 系列的 token 计数
+	"/v1/alpha/search":          protocolResponses, // Codex standalone 联网搜索
 	"/v1/chat/completions":       protocolOpenAI,
 	"/v1/messages":               protocolAnthropic,
 	"/v1/messages/count_tokens":  protocolAnthropic, // Messages 系列的 token 计数

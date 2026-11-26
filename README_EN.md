@@ -14,7 +14,7 @@ Different API proxy providers offer different model routing options at different
 ## Features
 
 - **Pass-Through** - Uses `httputil.ReverseProxy`, forwarding Body unchanged while only modifying routing-required headers (Host and Authorization), with no content inspection or modification
-- **Multi-Protocol** - Supports `responses` (`/v1/responses`, `/v1/responses/input_tokens`), `openai` (`/v1/chat/completions`), and `anthropic` (`/v1/messages`, `/v1/messages/count_tokens`) endpoints, forwarding each request unchanged to the same upstream endpoint
+- **Multi-Protocol** - Supports `responses` (`/v1/responses`, `/v1/responses/input_tokens`, `/v1/alpha/search`), `openai` (`/v1/chat/completions`), and `anthropic` (`/v1/messages`, `/v1/messages/count_tokens`) endpoints, forwarding each request unchanged to the same upstream endpoint
 - **Flexible Routing** - Full model name matching via TOML configuration; per-protocol override lets the same model route to different platforms per protocol
 - **Platform Abstraction** - Multiple models on the same platform share base_url and api_key
 - **Platform Rate Limit** - Optionally set `rpm` (requests per minute) per platform; excess requests queue inside the proxy instead of getting a 429
@@ -24,7 +24,7 @@ Different API proxy providers offer different model routing options at different
 - **Log Window** - View program runtime logs, with optional auto-show on startup
 - **Request Debug Log** - Optionally enabled from the tray menu; appends every incoming client request (headers + raw body) to a separate file, off by default and never remembered across restarts
 
-> **Five endpoints are supported**: `/v1/responses`, `/v1/responses/input_tokens` (OpenAI Responses API, used by Codex), `/v1/chat/completions` (OpenAI Chat Completions API), and `/v1/messages`, `/v1/messages/count_tokens` (Anthropic Messages API). Requests are forwarded unchanged to the same upstream endpoint, with only Host and auth headers replaced (Anthropic uses `x-api-key` automatically).
+> **Six endpoints are supported**: `/v1/responses`, `/v1/responses/input_tokens` (OpenAI Responses API, used by Codex), `/v1/alpha/search` (Codex standalone web search), `/v1/chat/completions` (OpenAI Chat Completions API), and `/v1/messages`, `/v1/messages/count_tokens` (Anthropic Messages API). Requests are forwarded unchanged to the same upstream endpoint, with only Host and auth headers replaced (Anthropic uses `x-api-key` automatically).
 
 ## Quick Start
 
@@ -59,9 +59,11 @@ platform = "openai"
 ```
 
 > **Protocol note**: the client endpoint determines the protocol, and the request is forwarded unchanged to the same upstream endpoint —
-> `POST /v1/responses`, `POST /v1/responses/input_tokens` → `responses`, `POST /v1/chat/completions` → `openai`, `POST /v1/messages`, `POST /v1/messages/count_tokens` → `anthropic`.
+> `POST /v1/responses`, `POST /v1/responses/input_tokens`, `POST /v1/alpha/search` → `responses`, `POST /v1/chat/completions` → `openai`, `POST /v1/messages`, `POST /v1/messages/count_tokens` → `anthropic`.
 > Routing matches `(protocol, model) → platform`: first `[models.<protocol>]`, then `[models]`, then the `[default].platform` fallback.
 > So the same model name can point to different platforms across protocols. When forwarding to an Anthropic upstream the proxy uses `x-api-key` (adding a default `anthropic-version` if missing) and never leaks client credentials.
+
+> **Codex built-in web search**: `/v1/alpha/search` is the standalone search endpoint used by newer Codex CLI versions; both request and response bodies are forwarded unchanged, and model resolution follows the `responses` segment (`[models.responses]` → `[models]` → `[default].platform`). It requires the upstream platform to implement the endpoint itself — relays that only support `/v1/responses` will answer this request with 404, which is an upstream capability gap rather than a proxy issue.
 
 ### Ordered Multi-Platform Rotation
 
