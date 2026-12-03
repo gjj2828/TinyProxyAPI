@@ -1589,8 +1589,8 @@ func TestProxyHandlerLogsAllNon2xxResponses(t *testing.T) {
 		t.Fatalf("应产生 5 行失败日志，实际 %d 行:\n%s", n, out)
 	}
 	for _, want := range []string{
-		"protocol=openai model=m platform=up status=429",
-		"protocol=openai model=m platform=up status=500",
+		"protocol=openai endpoint=/v1/chat/completions model=m platform=up status=429",
+		"protocol=openai endpoint=/v1/chat/completions model=m platform=up status=500",
 		"status=400", "status=401", "status=404",
 	} {
 		if !strings.Contains(out, want) {
@@ -1709,13 +1709,16 @@ func TestProxyHandlerLogsStreamingErrorWithPlatform(t *testing.T) {
 	if !strings.Contains(out, "model=m") || !strings.Contains(out, "platform=up") {
 		t.Errorf("ErrorLog 前缀应包含 model 与 platform，实际：%s", out)
 	}
+	if !strings.Contains(out, "endpoint=/v1/chat/completions") {
+		t.Errorf("ErrorLog 前缀应包含 endpoint=/v1/chat/completions，实际：%s", out)
+	}
 	if n := atomic.LoadInt32(&hits); n != 1 {
 		t.Errorf("不得触发重试，上游应只收到 1 个请求，实际 %d", n)
 	}
 }
 
 // TestProxyHandlerLogsUnknownPath 验证未知路径的 404 也产生失败日志，
-// 字段为 protocol=- model=- platform=- status=404。
+// 字段为 protocol=- endpoint=/v1/embeddings model=- platform=- status=404。
 func TestProxyHandlerLogsUnknownPath(t *testing.T) {
 	buf, restore := captureLog(t)
 	defer restore()
@@ -1727,8 +1730,35 @@ func TestProxyHandlerLogsUnknownPath(t *testing.T) {
 		t.Fatalf("未知路径应返回 404，实际 %d", w.Code)
 	}
 	out := buf.String()
-	if !strings.Contains(out, "proxy request failed: protocol=- model=- platform=- status=404") {
-		t.Errorf("未知路径的 404 日志应为 protocol=- model=- platform=- status=404，实际：%s", out)
+	if !strings.Contains(out, "proxy request failed: protocol=- endpoint=/v1/embeddings model=- platform=- status=404") {
+		t.Errorf("未知路径的 404 日志应为 protocol=- endpoint=/v1/embeddings model=- platform=- status=404，实际：%s", out)
+	}
+}
+
+// TestProxyHandlerLogsEndpointPath 验证失败日志记录客户端请求的原始路径：
+// /v1/responses 与 /v1/alpha/search 同属 responses 协议，
+// 日志里的 endpoint 必须能把这两个端点区分开。
+func TestProxyHandlerLogsEndpointPath(t *testing.T) {
+	buf, restore := captureLog(t)
+	defer restore()
+
+	up := newUpstream(t, "up", &hitRecorder{}, http.StatusServiceUnavailable)
+	cfg := rrConfig(map[string]config.Platform{
+		"up": {BaseURL: up.URL, APIKey: "sk-up"},
+	}, map[string][]string{"m": {"up"}})
+	h := NewProxyHandler(matcher.NewMatcher(cfg), nil, nil)
+
+	rrPost(t, h, "/v1/responses", "m", "client-key")
+	out := buf.String()
+	if !strings.Contains(out, "protocol=responses endpoint=/v1/responses") {
+		t.Errorf("失败日志应包含 protocol=responses endpoint=/v1/responses，实际：%s", out)
+	}
+
+	buf.Reset()
+	rrPost(t, h, "/v1/alpha/search", "m", "client-key")
+	out = buf.String()
+	if !strings.Contains(out, "protocol=responses endpoint=/v1/alpha/search") {
+		t.Errorf("失败日志应包含 protocol=responses endpoint=/v1/alpha/search，实际：%s", out)
 	}
 }
 

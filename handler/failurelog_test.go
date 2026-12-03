@@ -71,23 +71,23 @@ func TestStatusWriterPreservesResponseControllerInterfaces(t *testing.T) {
 }
 
 // TestLogRequestFailureFormatsFields 钉住失败日志的精确行格式：
-// 前缀 + 各字段；空字段写 -；有底层错误时追加 error="..."。
+// 前缀 + 各字段（含 endpoint 端点路径）；空字段写 -；有底层错误时追加 error="..."。
 func TestLogRequestFailureFormatsFields(t *testing.T) {
 	buf, restore := captureLog(t)
 	defer restore()
 
 	// 429 且无底层错误
-	logRequestFailure(&requestOutcome{protocol: "openai", model: "m", platformID: "p", status: http.StatusTooManyRequests})
+	logRequestFailure(&requestOutcome{protocol: "openai", endpoint: "/v1/chat/completions", model: "m", platformID: "p", status: http.StatusTooManyRequests})
 	line := buf.String()
-	want := "proxy request failed: protocol=openai model=m platform=p status=429"
+	want := "proxy request failed: protocol=openai endpoint=/v1/chat/completions model=m platform=p status=429"
 	if !strings.Contains(line, want) {
 		t.Errorf("失败日志应包含 %q，实际：%s", want, line)
 	}
 
 	// 有底层错误时追加 error="..."
 	buf.Reset()
-	logRequestFailure(&requestOutcome{protocol: "openai", model: "m", platformID: "p", status: 502, err: errors.New("boom")})
-	want2 := "proxy request failed: protocol=openai model=m platform=p status=502 error=\"boom\""
+	logRequestFailure(&requestOutcome{protocol: "openai", endpoint: "/v1/chat/completions", model: "m", platformID: "p", status: 502, err: errors.New("boom")})
+	want2 := "proxy request failed: protocol=openai endpoint=/v1/chat/completions model=m platform=p status=502 error=\"boom\""
 	if !strings.Contains(buf.String(), want2) {
 		t.Errorf("带错误的失败日志应包含 %q，实际：%s", want2, buf.String())
 	}
@@ -95,7 +95,7 @@ func TestLogRequestFailureFormatsFields(t *testing.T) {
 	// 全部空字段写 -
 	buf.Reset()
 	logRequestFailure(&requestOutcome{status: http.StatusNotFound})
-	want3 := "proxy request failed: protocol=- model=- platform=- status=404"
+	want3 := "proxy request failed: protocol=- endpoint=- model=- platform=- status=404"
 	if !strings.Contains(buf.String(), want3) {
 		t.Errorf("空字段应写 -，期望包含 %q，实际：%s", want3, buf.String())
 	}

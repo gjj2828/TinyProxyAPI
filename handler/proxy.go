@@ -97,9 +97,16 @@ func (h *ProxyHandler) currentMatcher() *matcher.Matcher {
 func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// 每个请求先固定响应元数据的初始值：协议/模型/平台未知时为 -，
 	// 后续路径按需覆盖；请求结束时统一输出一行失败日志（2xx 静默）。
-	outcome := &requestOutcome{protocol: "-", model: "-", platformID: "-"}
+	outcome := &requestOutcome{protocol: "-", endpoint: "-", model: "-", platformID: "-"}
 	sw := &statusWriter{ResponseWriter: w, outcome: outcome}
 	defer logRequestFailure(outcome)
+
+	// 客户端请求的原始路径：与协议无关（未知路径也照实记），
+	// 用于在失败日志里区分同一协议族下的不同端点
+	// （/v1/responses 与 /v1/alpha/search 都属 responses）。
+	if r.URL.Path != "" {
+		outcome.endpoint = r.URL.Path
+	}
 
 	// Handle GET /v1/models
 	if r.Method == http.MethodGet && r.URL.Path == "/v1/models" {
@@ -290,10 +297,11 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	// 流式响应中途断开等无法再改写状态码的错误（响应头已发 200 后，
 	// 状态码定格，失败日志走不了 logRequestFailure）由 ReverseProxy.ErrorLog
-	// 捕获：前缀带 protocol/model/platform，logger 复用标准库 log 的现有
+	// 捕获：前缀带 protocol/endpoint/model/platform，logger 复用标准库 log 的现有
 	// 输出出口（log.Writer/log.Flags，main.go 已把 log 接到日志文件）。
 	proxy.ErrorLog = log.New(log.Writer(),
-		"proxy upstream error: protocol="+outcome.protocol+" model="+outcome.model+" platform="+outcome.platformID+" ",
+		"proxy upstream error: protocol="+outcome.protocol+" endpoint="+outcome.endpoint+
+			" model="+outcome.model+" platform="+outcome.platformID+" ",
 		log.Flags())
 
 	proxy.ServeHTTP(sw, r)

@@ -12,6 +12,7 @@ import (
 // requestlog 包负责，本文件不碰它）。
 type requestOutcome struct {
 	protocol   string // 端点协议（responses/openai/anthropic），非协议端点为 "-"
+	endpoint   string // 客户端请求的原始路径（如 /v1/responses、/v1/alpha/search），未知时 "-"
 	model      string // 客户端请求的模型，未解析出来时 "-"
 	platformID string // 轮询选中的平台 ID，未选中时 "-"
 	status     int    // 首次 WriteHeader 的状态码；从未写响应时 0（按 200 处理）
@@ -63,6 +64,7 @@ func (w *statusWriter) Unwrap() http.ResponseWriter {
 
 // logRequestFailure 对最终状态码不在 [200,300) 的请求输出一行失败日志。
 // 状态 0（handler 未写任何响应，如限流排队期间客户端断开）按 200 处理，不输出。
+// 字段依次为 protocol/endpoint/model/platform/status；endpoint 是客户端请求的原始路径。
 // 有底层错误时追加 error="..."；空字段写 -。
 // 日志走标准库 log，main.go 已经把 log 的输出接到现有日志出口。
 func logRequestFailure(o *requestOutcome) {
@@ -75,8 +77,8 @@ func logRequestFailure(o *requestOutcome) {
 		status = http.StatusOK
 	}
 	if status < 200 || status >= 300 {
-		line := fmt.Sprintf("proxy request failed: protocol=%s model=%s platform=%s status=%d",
-			dash(o.protocol), dash(o.model), dash(o.platformID), status)
+		line := fmt.Sprintf("proxy request failed: protocol=%s endpoint=%s model=%s platform=%s status=%d",
+			dash(o.protocol), dash(o.endpoint), dash(o.model), dash(o.platformID), status)
 		if o.err != nil {
 			line += fmt.Sprintf(" error=%q", o.err)
 		}
