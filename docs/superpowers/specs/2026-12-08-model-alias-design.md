@@ -119,8 +119,12 @@ ModelAliases map[string]string `toml:"model_aliases"`
 // SetModel 返回把 body 顶层 model 字段替换为 model 后的字节。
 // body 不是 JSON 对象、没有顶层 model 字段、或 model 不是字符串时，
 // 原样返回 body（不改写、不报错）。
-func SetModel(body []byte, model string) ([]byte, error)
+func SetModel(body []byte, model string) []byte
 ```
+
+不返回 error：body 的合法性在 handler 里已经校验过（解析顶层 `model` 失败会先回 400），
+走到这里的 body 一定是合法 JSON。因此 `SetModel` 内部遇到任何异常情况都退化为「原样返回」，
+不存在需要向上抛错的路径。
 
 **实现手法：偏移拼接，不重建。**
 
@@ -137,6 +141,9 @@ func SetModel(body []byte, model string) ([]byte, error)
 顶层出现**重复 `model` 键**（JSON 病态但合法）时，只替换**第一个**，其余原样保留。
 
 替换用的新值经 `json.Marshal` 转义，因此别名值里含引号或特殊字符也是安全的。
+
+注意「重复 `model` 键只替换第一个」这条规则要求实现**只取第一个命中的偏移区间**，
+而不是把所有命中区间都替换掉。
 
 ### `handler`：接线
 
