@@ -155,7 +155,13 @@ func SetModel(body []byte, model string) []byte
 - 同步修正长度：
   - `r.ContentLength = int64(len(新 body))`
   - `r.Header.Set("Content-Length", strconv.Itoa(len(新 body)))`
-  - chunked 请求（原本 `ContentLength == -1`）也要改成定长，否则上游收到的是长度不明的流
+  - **必须清掉 `r.TransferEncoding = nil`**：chunked 请求（原本 `ContentLength == -1`、
+    `TransferEncoding == ["chunked"]`）只设 `ContentLength` 是不够的——Go transport 里
+    `TransferEncoding` 的优先级高于 `ContentLength`，实测上游仍收到
+    `TransferEncoding=[chunked]`、`ContentLength=-1` 的长度不明流。置 nil 之后上游才收到
+    定长的 `Content-Length: 27`。
+    （实测记录：改写前 body 27 字节的 chunked 请求，清 `TransferEncoding` 前上游看到
+    `contentLength=-1 headerCL="" TE=[chunked]`，清空后看到 `contentLength=27 headerCL="27" TE=[]`。）
 
 `Content-Length` 必须同步改，否则 Go transport 报
 `http: ContentLength=X with Body length Y`。
