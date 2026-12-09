@@ -11,11 +11,13 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync/atomic"
 
 	"github.com/gjj2828/TinyProxyAPI/limiter"
 	"github.com/gjj2828/TinyProxyAPI/matcher"
+	"github.com/gjj2828/TinyProxyAPI/modelalias"
 	"github.com/gjj2828/TinyProxyAPI/routing"
 )
 
@@ -38,7 +40,7 @@ const defaultAnthropicVersion = "2023-06-01"
 var endpointProtocol = map[string]string{
 	"/v1/responses":              protocolResponses,
 	"/v1/responses/input_tokens": protocolResponses, // Responses 系列的 token 计数
-	"/v1/alpha/search":          protocolResponses, // Codex standalone 联网搜索
+	"/v1/alpha/search":           protocolResponses, // Codex standalone 联网搜索
 	"/v1/chat/completions":       protocolOpenAI,
 	"/v1/messages":               protocolAnthropic,
 	"/v1/messages/count_tokens":  protocolAnthropic, // Messages 系列的 token 计数
@@ -226,6 +228,21 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			},
 		})
 		return
+	}
+
+	// 上游模型名改写：平台可以声明「客户端可见模型名 → 上游真实模型名」的别名表。
+	// 同一个客户端模型名打到不同上游时，各上游的真实模型名可能不同，
+	// 由平台的别名表在转发前改写。未命中或新旧同名则原样转发——
+	// 未配置别名的平台行为与改写功能上线前完全一致。
+	if upstreamModel, ok := platform.ModelAliases[reqBody.Model]; ok && upstreamModel != reqBody.Model {
+		newBody := modelalias.SetModel(bodyBytes, upstreamModel)
+		r.Body = io.NopCloser(bytes.NewReader(newBody))
+		// 三处长度同步缺一不可：ContentLength 字段、Content-Length 头，
+		// 以及清掉 TransferEncoding——Go transport 里 TransferEncoding 的优先级
+		// 高于 ContentLength，chunked 请求不清它，上游收到的是长度不明的流。
+		r.ContentLength = int64(len(newBody))
+		r.Header.Set("Content-Length", strconv.Itoa(len(newBody)))
+		r.TransferEncoding = nil
 	}
 
 	// 平台级 RPM 限流：额度耗尽时在代理内部排队，直到窗口腾出空位。

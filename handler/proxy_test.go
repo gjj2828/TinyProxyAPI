@@ -13,6 +13,7 @@ import (
 	"os"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1880,5 +1881,258 @@ func TestProxyHandlerListModelsJoinsPlatformIDs(t *testing.T) {
 	}
 	if got := owned["agnes-solo"]; got != "single" {
 		t.Errorf("单平台模型 owned_by 应不变，实际 %q", got)
+	}
+}
+
+// TestProxyHandler_RewritesModelByPlatformAlias 验证命中平台别名表时，
+// 出站请求体顶层 model 被改写成上游真名，其余字段原样保留。
+func TestProxyHandler_RewritesModelByPlatformAlias(t *testing.T) {
+	log.SetOutput(io.Discard)
+	defer log.SetOutput(io.Discard)
+
+	type captured struct {
+		body          string
+		contentLength int64
+		headerCL      string
+		transferEnc   []string
+	}
+	capturedCh := make(chan captured, 1)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		capturedCh <- captured{
+			body:          string(b),
+			contentLength: r.ContentLength,
+			headerCL:      r.Header.Get("Content-Length"),
+			transferEnc:   r.TransferEncoding,
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer upstream.Close()
+
+	cfg := &config.Config{
+		AllowedKeys: []string{"client-key"},
+		Platforms: map[string]config.Platform{
+			"intern-ai": {
+				BaseURL: upstream.URL,
+				APIKey:  "sk-upstream",
+				ModelAliases: map[string]string{
+					"deepseek-flash": "deepseek-v4.1-flash-1017",
+				},
+			},
+		},
+		Models: map[string][]string{
+			"deepseek-flash": {"intern-ai"},
+		},
+	}
+	h := NewProxyHandler(matcher.NewMatcher(cfg), nil, nil)
+
+	body := `{"model":"deepseek-flash","stream":true,"note":"a, b"}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewBufferString(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer client-key")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d (%s)", w.Code, w.Body.String())
+	}
+
+	got := <-capturedCh
+	wantBody := `{"model":"deepseek-v4.1-flash-1017","stream":true,"note":"a, b"}`
+	if got.body != wantBody {
+		t.Errorf("expected upstream body %q, got %q", wantBody, got.body)
+	}
+	if got.contentLength != int64(len(wantBody)) {
+		t.Errorf("expected ContentLength %d, got %d", len(wantBody), got.contentLength)
+	}
+	if got.headerCL != strconv.Itoa(len(wantBody)) {
+		t.Errorf("expected Content-Length header %q, got %q", strconv.Itoa(len(wantBody)), got.headerCL)
+	}
+	if len(got.transferEnc) != 0 {
+		t.Errorf("expected no Transfer-Encoding upstream, got %v", got.transferEnc)
+	}
+}
+
+// TestProxyHandler_AllEndpointsRewriteModel 验证六个已支持端点都做模型名改写。
+func TestProxyHandler_AllEndpointsRewriteModel(t *testing.T) {
+	log.SetOutput(io.Discard)
+	defer log.SetOutput(io.Discard)
+
+	capturedCh := make(chan string, 1)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		capturedCh <- string(b)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer upstream.Close()
+
+	cfg := &config.Config{
+		AllowedKeys: []string{"client-key"},
+		Platforms: map[string]config.Platform{
+			"up": {
+				BaseURL:      upstream.URL,
+				APIKey:       "sk-upstream",
+				ModelAliases: map[string]string{"model-a": "upstream-model"},
+			},
+		},
+		Models: map[string][]string{"model-a": {"up"}},
+	}
+	h := NewProxyHandler(matcher.NewMatcher(cfg), nil, nil)
+
+	paths := []string{
+		"/v1/responses",
+		"/v1/responses/input_tokens",
+		"/v1/alpha/search",
+		"/v1/chat/completions",
+		"/v1/messages",
+		"/v1/messages/count_tokens",
+	}
+	for _, path := range paths {
+		t.Run(path, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, path, bytes.NewBufferString(`{"model":"model-a"}`))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Authorization", "Bearer client-key")
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, req)
+
+			if w.Code != http.StatusOK {
+				t.Fatalf("expected 200, got %d (%s)", w.Code, w.Body.String())
+			}
+			got := <-capturedCh
+			if !strings.Contains(got, `"model":"upstream-model"`) {
+				t.Errorf("expected upstream model rewritten, got %q", got)
+			}
+		})
+	}
+}
+
+// TestProxyHandler_NoAliasLeavesBodyUntouched 验证未配别名时，
+// 上游收到的 body 与入站 body 逐字节相同（现有配置行为不变）。
+func TestProxyHandler_NoAliasLeavesBodyUntouched(t *testing.T) {
+	log.SetOutput(io.Discard)
+	defer log.SetOutput(io.Discard)
+
+	capturedCh := make(chan string, 1)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		capturedCh <- string(b)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer upstream.Close()
+
+	cfg := &config.Config{
+		AllowedKeys: []string{"client-key"},
+		Platforms: map[string]config.Platform{
+			"up": {BaseURL: upstream.URL, APIKey: "sk-upstream"},
+		},
+		Models: map[string][]string{"model-a": {"up"}},
+	}
+	h := NewProxyHandler(matcher.NewMatcher(cfg), nil, nil)
+
+	body := "{\n  \"model\": \"model-a\",\n  \"x\": 1\n}"
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewBufferString(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer client-key")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d (%s)", w.Code, w.Body.String())
+	}
+	got := <-capturedCh
+	if got != body {
+		t.Errorf("expected body unchanged %q, got %q", body, got)
+	}
+}
+
+// TestProxyHandler_AliasMissLeavesBodyUntouched 验证别名表未命中该模型名时，
+// 上游收到的 body 与入站 body 逐字节相同。
+func TestProxyHandler_AliasMissLeavesBodyUntouched(t *testing.T) {
+	log.SetOutput(io.Discard)
+	defer log.SetOutput(io.Discard)
+
+	capturedCh := make(chan string, 1)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		capturedCh <- string(b)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer upstream.Close()
+
+	cfg := &config.Config{
+		AllowedKeys: []string{"client-key"},
+		Platforms: map[string]config.Platform{
+			"up": {
+				BaseURL:      upstream.URL,
+				APIKey:       "sk-upstream",
+				ModelAliases: map[string]string{"other-model": "upstream-model"},
+			},
+		},
+		Models: map[string][]string{"model-a": {"up"}},
+	}
+	h := NewProxyHandler(matcher.NewMatcher(cfg), nil, nil)
+
+	body := `{"model":"model-a","x":1}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewBufferString(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer client-key")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d (%s)", w.Code, w.Body.String())
+	}
+	got := <-capturedCh
+	if got != body {
+		t.Errorf("expected body unchanged %q, got %q", body, got)
+	}
+}
+
+// TestProxyHandler_AliasAppliesOnDefaultPlatform 验证走 [default].platform 兜底、
+// 模型不在 [models] 里的请求同样会被改写——这是平台级别名表相对
+// 「别名写在 [models] 里」方案多出来的能力。
+func TestProxyHandler_AliasAppliesOnDefaultPlatform(t *testing.T) {
+	log.SetOutput(io.Discard)
+	defer log.SetOutput(io.Discard)
+
+	capturedCh := make(chan string, 1)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		capturedCh <- string(b)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer upstream.Close()
+
+	cfg := &config.Config{
+		AllowedKeys: []string{"client-key"},
+		Default:     config.DefaultConfig{Platform: "up"},
+		Platforms: map[string]config.Platform{
+			"up": {
+				BaseURL:      upstream.URL,
+				APIKey:       "sk-upstream",
+				ModelAliases: map[string]string{"unlisted-model": "upstream-model"},
+			},
+		},
+		Models: map[string][]string{},
+	}
+	h := NewProxyHandler(matcher.NewMatcher(cfg), nil, nil)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewBufferString(`{"model":"unlisted-model"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer client-key")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d (%s)", w.Code, w.Body.String())
+	}
+	got := <-capturedCh
+	if !strings.Contains(got, `"model":"upstream-model"`) {
+		t.Errorf("expected upstream model rewritten on default platform, got %q", got)
 	}
 }
