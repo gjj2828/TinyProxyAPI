@@ -2136,3 +2136,57 @@ func TestProxyHandler_AliasAppliesOnDefaultPlatform(t *testing.T) {
 		t.Errorf("expected upstream model rewritten on default platform, got %q", got)
 	}
 }
+
+// TestProxyHandler_AliasAppliesToDuplicateModelKey 验证重复 model 键时，
+// 别名查找与改写目标指向同一个键：别名查找用 json.Unmarshal（最后一个生效值，
+// null 被忽略），改写目标必须与之一致，否则上游仍看到客户端别名、改写形同虚设。
+func TestProxyHandler_AliasAppliesToDuplicateModelKey(t *testing.T) {
+	log.SetOutput(io.Discard)
+	defer log.SetOutput(io.Discard)
+
+	capturedCh := make(chan string, 1)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		capturedCh <- string(b)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer upstream.Close()
+
+	cfg := &config.Config{
+		AllowedKeys: []string{"client-key"},
+		Platforms: map[string]config.Platform{
+			"up": {
+				BaseURL:      upstream.URL,
+				APIKey:       "sk-upstream",
+				ModelAliases: map[string]string{"model-a": "upstream-model"},
+			},
+		},
+		Models: map[string][]string{"model-a": {"up"}},
+	}
+	h := NewProxyHandler(matcher.NewMatcher(cfg), nil, nil)
+
+	// 最后一个 model 是 null：json.Unmarshal 忽略它，model 名仍是 "model-a"。
+	body := `{"model":"model-a","model":null,"x":1}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewBufferString(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer client-key")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d (%s)", w.Code, w.Body.String())
+	}
+	got := <-capturedCh
+
+	// 上游侧按同一套语义解析（最后一个非 null 生效）必须看到上游真名。
+	var parsed struct {
+		Model string `json:"model"`
+	}
+	if err := json.Unmarshal([]byte(got), &parsed); err != nil {
+		t.Fatalf("upstream body decode failed: %v (body %q)", err, got)
+	}
+	if parsed.Model != "upstream-model" {
+		t.Errorf("expected upstream model %q, got %q (body %q)", "upstream-model", parsed.Model, got)
+	}
+}

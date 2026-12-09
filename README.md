@@ -11,11 +11,11 @@
 
 市面上的 API 中转站定价不一：有些提供 `luna` 转发但倍率较高，有些只有 `terra`/`sol`/`astra` 等转发且倍率较低。通过 CPA 代理的请求经常会被中转站识别拦截导致失败。
 
-TinyProxyAPI 的核心优势在于**透传**——除了必须替换的 Header 中的 Host 和 Authorization 之外，Header 中的其他字段和 Body 中的所有内容都原封不动转发，转发行为接近直接请求，因此不会被中转站的风控机制识别。可以将不同平台的中转站聚合起来，通过配置文件按模型名自动路由到合适的中转站。切换中转站只需改 `config.toml`，Codex 客户端侧全程无感知。
+TinyProxyAPI 的核心优势在于**透传**——除了必须替换的 Header 中的 Host 和 Authorization 之外，Header 中的其他字段和 Body 中的所有内容都原封不动转发，转发行为接近直接请求，因此不会被中转站的风控机制识别。可以将不同平台的中转站聚合起来，通过配置文件按模型名自动路由到合适的中转站。切换中转站只需改 `config.toml`，Codex 客户端侧全程无感知。（唯一例外：平台配置了[模型别名](#上游模型名改写模型别名)时，请求体顶层 `model` 字段会被改写成上游真名，Body 的其余内容仍原封不动。）
 
 ## 特性
 
-- **透传** - 使用 `httputil.ReverseProxy`，Body 原封不动转发，仅替换路由必需的 Header（Host 和 Authorization），不进行任何内容检查或修改
+- **透传** - 使用 `httputil.ReverseProxy`，Body 原封不动转发，仅替换路由必需的 Header（Host 和 Authorization），不做内容检查；唯一的例外是可选的模型名改写（见「上游模型名改写」）
 - **多协议** - 支持 `responses`（`/v1/responses`、`/v1/responses/input_tokens`、`/v1/alpha/search`）、`openai`（`/v1/chat/completions`）、`anthropic`（`/v1/messages`、`/v1/messages/count_tokens`）三种协议端点，请求按原格式透传到上游同名端点
 - **灵活路由** - 模型名全量匹配，通过 TOML 配置；可按协议覆盖，让同一模型在不同协议下走不同平台
 - **平台抽象** - 同一平台的多个模型共享 base_url 和 api_key
@@ -27,7 +27,7 @@ TinyProxyAPI 的核心优势在于**透传**——除了必须替换的 Header �
 - **日志窗口** - 可查看程序运行日志，支持启动时自动显示
 - **请求调试记录** - 托盘菜单可开启，把收到的客户端请求（请求头 + 原始请求体）追加写入独立文件，默认关闭且不记住状态
 
-> **已支持六种端点**：`/v1/responses`、`/v1/responses/input_tokens`（OpenAI Responses API，Codex 使用）、`/v1/alpha/search`（Codex standalone 联网搜索）、`/v1/chat/completions`（OpenAI Chat Completions API）、`/v1/messages`、`/v1/messages/count_tokens`（Anthropic Messages API）。请求按原格式透传到上游同名端点，代理仅替换 Host 与鉴权头（Anthropic 自动使用 `x-api-key`）。
+> **已支持六种端点**：`/v1/responses`、`/v1/responses/input_tokens`（OpenAI Responses API，Codex 使用）、`/v1/alpha/search`（Codex standalone 联网搜索）、`/v1/chat/completions`（OpenAI Chat Completions API）、`/v1/messages`、`/v1/messages/count_tokens`（Anthropic Messages API）。请求按原格式透传到上游同名端点，代理仅替换 Host 与鉴权头（Anthropic 自动使用 `x-api-key`）；若平台配置了模型别名表，请求体顶层 `model` 会被改写成上游真名。
 
 ## 快速开始
 
@@ -116,6 +116,8 @@ api_key = "your-intern-ai-key"
 - **只改顶层 `model` 字段**，其余字段逐字节原样保留；六个端点
   （`/v1/responses`、`/v1/responses/input_tokens`、`/v1/alpha/search`、
   `/v1/chat/completions`、`/v1/messages`、`/v1/messages/count_tokens`）统一适用。
+- **改写目标与解析规则一致**：代理解析客户端模型名用的是 JSON 的标准规则，
+  改写命中的也是同一个键（键名大小写不敏感，重复键取最后一个生效的值）。
 - **响应体不改写**：上游返回的 `"model":"deepseek-v4.1-flash-1017"` 原样给客户端。
   `GET /v1/models` 列出的也是客户端可见名，不暴露上游真名。
 - **请求日志记的是原始入站 body**（客户端发的名字），改写只发生在出站方向。

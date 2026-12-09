@@ -142,10 +142,18 @@ func SetModel(body []byte, model string) []byte
 
 替换用的新值经 `json.Marshal` 转义，因此别名值里含引号或特殊字符也是安全的。
 
-注意「重复 `model` 键只替换最后一个」这条规则不是随手挑的：调用方解析 `model`
-名用的是 `json.Unmarshal`，它在重复键时保留**最后一个**。若改写第一个，
-别名查找会命中最后一个的值、被改写的却是第一个的值，上游仍看到旧名——
-改写等于不生效。因此改写目标必须与 `json.Unmarshal` 的取值语义一致。
+目标键的选取规则必须与 `json.Unmarshal` 解到 `struct{ Model string }` 时**完全一致**，
+否则「别名查找用的值」与「被改写的键」会错位，改写等于不生效：
+
+| 输入 | `json.Unmarshal` 取值 | 改写目标 |
+|---|---|---|
+| `{"model":"a"}` | `a` | `model` 的值 |
+| `{"Model":"a"}` | `a`（键名大小写不敏感） | `Model` 的值 |
+| `{"model":"a","model":"b"}` | `b`（重复键取最后一个） | 最后一个 `model` 的值 |
+| `{"model":"a","model":null}` | `a`（null 被忽略） | 第一个 `model` 的值 |
+| `{"model":123}` | 反序列化报错（整个请求 400） | 不改写 |
+
+顶层对象必须**完整闭合**（缺右括号、尾逗号等非法 JSON）才改写，否则原样返回。
 
 ### `handler`：接线
 
@@ -179,6 +187,8 @@ func SetModel(body []byte, model string) []byte
 | body 没有顶层 `model` | 原样转发，不报错 |
 | 顶层 `model` 不是字符串 | 原样转发，不报错 |
 | 顶层 `model` 重复出现 | 只替换最后一个（与 `json.Unmarshal` 取值一致） |
+| 顶层 `model` 键名大小写不同（`Model`/`MODEL`） | 同样改写（与 `json.Unmarshal` 一致） |
+| 顶层对象不是合法 JSON（缺右括号、尾逗号） | 原样转发，不报错 |
 
 六个已支持端点统一适用（`model` 字段位置一致）：
 `/v1/responses`、`/v1/responses/input_tokens`、`/v1/alpha/search`、
@@ -210,6 +220,9 @@ func SetModel(body []byte, model string) []byte
 - 嵌套结构里的 `model` 不被改动。
 - 非 JSON 对象 / 缺顶层 `model` / `model` 非字符串 → 原样返回。
 - 重复 `model` 键 → 只替换最后一个（与 `json.Unmarshal` 取值一致）。
+- 键名大小写不敏感（`Model`）→ 同样改写。
+- `null` 值 → 忽略，保留此前的值。
+- 顶层对象非法 JSON（缺右括号、尾逗号）→ 原样返回。
 - 别名值含引号等特殊字符 → 正确转义。
 
 ### `handler`

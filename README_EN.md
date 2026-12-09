@@ -9,11 +9,11 @@
 
 ## Background
 
-Different API proxy providers offer different model routing options at different rates: some offer `luna` forwarding but at higher multipliers, while others only have `terra`/`sol`/`astra` at lower rates. Requests routed through CPA proxies are often blocked or flagged by these services. TinyProxyAPI solves this by acting as a **pass-through** proxy — besides the Host and Authorization headers that must be replaced for routing, all other headers and the entire request body are forwarded unchanged, making forwarded requests appear nearly identical to direct ones and avoiding anti-fraud detection on the proxy services. You can aggregate multiple proxy providers and route different models to the most cost-effective provider by editing `config.toml`, with no changes needed on the Codex client side.
+Different API proxy providers offer different model routing options at different rates: some offer `luna` forwarding but at higher multipliers, while others only have `terra`/`sol`/`astra` at lower rates. Requests routed through CPA proxies are often blocked or flagged by these services. TinyProxyAPI solves this by acting as a **pass-through** proxy — besides the Host and Authorization headers that must be replaced for routing, all other headers and the entire request body are forwarded unchanged, making forwarded requests appear nearly identical to direct ones and avoiding anti-fraud detection on the proxy services. You can aggregate multiple proxy providers and route different models to the most cost-effective provider by editing `config.toml`, with no changes needed on the Codex client side. (The one exception: when a platform declares [model aliases](#upstream-model-name-rewriting-model-aliases), the top-level `model` field of the request body is rewritten to the upstream real name; the rest of the body is still forwarded byte for byte.)
 
 ## Features
 
-- **Pass-Through** - Uses `httputil.ReverseProxy`, forwarding Body unchanged while only modifying routing-required headers (Host and Authorization), with no content inspection or modification
+- **Pass-Through** - Uses `httputil.ReverseProxy`, forwarding Body unchanged while only modifying routing-required headers (Host and Authorization), with no content inspection; the only exception is the optional model name rewrite (see "Upstream Model Name Rewriting")
 - **Multi-Protocol** - Supports `responses` (`/v1/responses`, `/v1/responses/input_tokens`, `/v1/alpha/search`), `openai` (`/v1/chat/completions`), and `anthropic` (`/v1/messages`, `/v1/messages/count_tokens`) endpoints, forwarding each request unchanged to the same upstream endpoint
 - **Flexible Routing** - Full model name matching via TOML configuration; per-protocol override lets the same model route to different platforms per protocol
 - **Platform Abstraction** - Multiple models on the same platform share base_url and api_key
@@ -25,7 +25,7 @@ Different API proxy providers offer different model routing options at different
 - **Log Window** - View program runtime logs, with optional auto-show on startup
 - **Request Debug Log** - Optionally enabled from the tray menu; appends every incoming client request (headers + raw body) to a separate file, off by default and never remembered across restarts
 
-> **Six endpoints are supported**: `/v1/responses`, `/v1/responses/input_tokens` (OpenAI Responses API, used by Codex), `/v1/alpha/search` (Codex standalone web search), `/v1/chat/completions` (OpenAI Chat Completions API), and `/v1/messages`, `/v1/messages/count_tokens` (Anthropic Messages API). Requests are forwarded unchanged to the same upstream endpoint, with only Host and auth headers replaced (Anthropic uses `x-api-key` automatically).
+> **Six endpoints are supported**: `/v1/responses`, `/v1/responses/input_tokens` (OpenAI Responses API, used by Codex), `/v1/alpha/search` (Codex standalone web search), `/v1/chat/completions` (OpenAI Chat Completions API), and `/v1/messages`, `/v1/messages/count_tokens` (Anthropic Messages API). Requests are forwarded unchanged to the same upstream endpoint, with only Host and auth headers replaced (Anthropic uses `x-api-key` automatically); when a platform declares a model alias table, the top-level `model` of the request body is rewritten to the upstream real name.
 
 ## Quick Start
 
@@ -122,6 +122,10 @@ api_key = "your-intern-ai-key"
   is preserved. It applies to all six endpoints (`/v1/responses`,
   `/v1/responses/input_tokens`, `/v1/alpha/search`, `/v1/chat/completions`,
   `/v1/messages`, `/v1/messages/count_tokens`).
+- **The rewrite target follows the parsing rules**: the proxy resolves the client
+  model name with the standard JSON rules, and the rewrite hits that very key
+  (key names are matched case-insensitively; for duplicated keys the last
+  effective value wins).
 - **Responses are not rewritten**: the upstream `"model":"deepseek-v4.1-flash-1017"`
   reaches the client as-is. `GET /v1/models` also lists client-visible names and
   never exposes upstream names.

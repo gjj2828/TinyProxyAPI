@@ -89,6 +89,49 @@ func TestSetModel_DuplicateMatchesUnmarshal(t *testing.T) {
 	}
 }
 
+// TestSetModel_NullDuplicateKeepsPreviousValue 验证重复 model 键里后一个是 null 时，
+// 改写的是前一个：json.Unmarshal 把 null 视为「无操作」，保留此前的值，
+// 所以别名查找命中的正是前一个的值，被改写的也必须是它。
+func TestSetModel_NullDuplicateKeepsPreviousValue(t *testing.T) {
+	body := []byte(`{"model":"first","model":null}`)
+	got := SetModel(body, "new")
+
+	want := `{"model":"new","model":null}`
+	if string(got) != want {
+		t.Errorf("expected %q, got %q", want, string(got))
+	}
+}
+
+// TestSetModel_CaseInsensitiveKey 验证键名大小写不敏感时也能改写：
+// json.Unmarshal 会把 "Model"/"MODEL" 也解到同一个字段，
+// 别名查找命中的是它们，改写目标也必须是它们。
+func TestSetModel_CaseInsensitiveKey(t *testing.T) {
+	body := []byte(`{"Model":"old","x":1}`)
+	got := SetModel(body, "new")
+
+	want := `{"Model":"new","x":1}`
+	if string(got) != want {
+		t.Errorf("expected %q, got %q", want, string(got))
+	}
+}
+
+// TestSetModel_InvalidJSONLeftAlone 验证非法 JSON 一律不改写：
+// 缺右括号、尾逗号、值类型错误都原样返回。
+func TestSetModel_InvalidJSONLeftAlone(t *testing.T) {
+	cases := []string{
+		`{"model":"old"`,
+		`{"model":"old",}`,
+		`{"model":123,"model":"old"}`,
+	}
+
+	for _, body := range cases {
+		got := SetModel([]byte(body), "new")
+		if string(got) != body {
+			t.Errorf("expected body unchanged %q, got %q", body, string(got))
+		}
+	}
+}
+
 // TestSetModel_NoOpCases 验证各种不满足改写条件的输入都原样返回。
 func TestSetModel_NoOpCases(t *testing.T) {
 	cases := []struct {
