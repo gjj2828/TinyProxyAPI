@@ -602,10 +602,17 @@ git commit -m "feat(modelalias): add byte-preserving top-level model rewrite"
 
 **改写点的位置（重要）：** 在平台配置取到之后（`handler/proxy.go` 里 `m.Platform(platformID)` 成功之后）、构造 ReverseProxy 之前。改写必须发生在平台已知之后——别名表是**平台的**属性，不同平台的真名不同。
 
-**长度同步的三处改动（实测得出）：**
-- `r.ContentLength = int64(len(新 body))`
-- `r.Header.Set("Content-Length", strconv.Itoa(len(新 body)))`
-- `r.TransferEncoding = nil` —— chunked 请求只设前两项不够，Go transport 里 `TransferEncoding` 优先级高于 `ContentLength`，不清掉上游仍收到长度不明的流。
+**长度同步的三处改动（实测得出；Task 3 评审后补充说明）：**
+- `r.ContentLength = int64(len(新 body))` —— **必须**：出站的 `Content-Length` 由这个字段生成。
+- `r.Header.Set("Content-Length", strconv.Itoa(len(新 body)))` —— **冗余**：
+  `net/http` 出站时把请求头里的 `Content-Length` 排除在写入之外（`reqWriteExcludeHeader`），
+  真正发给上游的 `Content-Length` 由上一行生成。保留它只为请求自洽、便于观测。
+- `r.TransferEncoding = nil` —— **必须**：chunked 请求只设前两项不够，Go transport 里
+  `TransferEncoding` 优先级高于 `ContentLength`，不清掉上游仍收到长度不明的流。
+
+> Task 3 评审的变异测试结论：删掉 `r.ContentLength` 会让 handler 测试挂起并 FAIL，
+> 删掉 `Content-Length` 头那一行测试仍全绿——两行不等价，注释不要写成「三处缺一不可」。
+> 评审同时指出 `r.TransferEncoding = nil` 长期没有测试看守，已补 chunked 入站用例。
 
 - [ ] **Step 1: 写失败的测试**
 
@@ -926,9 +933,12 @@ Expected: 前两个 FAIL（上游收到的仍是 `deepseek-flash` / `model-a`）
 	if upstreamModel, ok := platform.ModelAliases[reqBody.Model]; ok && upstreamModel != reqBody.Model {
 		newBody := modelalias.SetModel(bodyBytes, upstreamModel)
 		r.Body = io.NopCloser(bytes.NewReader(newBody))
-		// 三处长度同步缺一不可：ContentLength 字段、Content-Length 头，
-		// 以及清掉 TransferEncoding——Go transport 里 TransferEncoding 的优先级
-		// 高于 ContentLength，chunked 请求不清它，上游收到的是长度不明的流。
+		// 长度同步有两处是必须的：
+		//   - ContentLength 字段：出站 Content-Length 由它生成；
+		//   - TransferEncoding 必须清空——Go transport 里 TransferEncoding 的优先级
+		//     高于 ContentLength，chunked 请求不清它，上游收到的是长度不明的流。
+		// Content-Length 头在出站时会被 net/http 排除（reqWriteExcludeHeader），
+		// 设置它只为请求自洽、便于观测，不影响上游收到什么。
 		r.ContentLength = int64(len(newBody))
 		r.Header.Set("Content-Length", strconv.Itoa(len(newBody)))
 		r.TransferEncoding = nil

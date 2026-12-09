@@ -163,8 +163,13 @@ func SetModel(body []byte, model string) []byte
 - 命中且不同时调用 `modelalias.SetModel`
 - 把返回的字节挂回 `r.Body`（`io.NopCloser(bytes.NewReader(...))`）
 - 同步修正长度：
-  - `r.ContentLength = int64(len(新 body))`
-  - `r.Header.Set("Content-Length", strconv.Itoa(len(新 body)))`
+  - `r.ContentLength = int64(len(新 body))`（**必须**）：出站的 `Content-Length`
+    由这个字段生成，字段与实际 body 长度不符时 Go transport 报
+    `http: ContentLength=X with Body length Y`。
+  - `r.Header.Set("Content-Length", strconv.Itoa(len(新 body)))`（**冗余**）：
+    `net/http` 出站时把请求头里的 `Content-Length` 排除在写入之外
+    （`reqWriteExcludeHeader`），真正发给上游的 `Content-Length` 由上一个字段生成。
+    保留这一行只为请求自洽、便于观测。
   - **必须清掉 `r.TransferEncoding = nil`**：chunked 请求（原本 `ContentLength == -1`、
     `TransferEncoding == ["chunked"]`）只设 `ContentLength` 是不够的——Go transport 里
     `TransferEncoding` 的优先级高于 `ContentLength`，实测上游仍收到
@@ -173,8 +178,10 @@ func SetModel(body []byte, model string) []byte
     （实测记录：改写前 body 27 字节的 chunked 请求，清 `TransferEncoding` 前上游看到
     `contentLength=-1 headerCL="" TE=[chunked]`，清空后看到 `contentLength=27 headerCL="27" TE=[]`。）
 
-`Content-Length` 必须同步改，否则 Go transport 报
-`http: ContentLength=X with Body length Y`。
+前两条**不等价**：变异测试实测，删掉 `r.ContentLength` 赋值会让 handler 测试挂起并
+FAIL，删掉 `Content-Length` 头那一行则测试全绿（上游收到的 `Content-Length` 不变）。
+`r.TransferEncoding = nil` 曾长期没有测试看守，已补 chunked 入站用例
+（`TestProxyHandler_RewritesModelByPlatformAliasChunked`）。
 
 ## 行为边界
 

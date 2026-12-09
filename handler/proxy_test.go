@@ -254,7 +254,7 @@ func TestProxyHandler_ProtocolRouting(t *testing.T) {
 				t.Fatalf("expected 200, got %d (%s)", w.Code, w.Body.String())
 			}
 
-			got := <-capturedCh
+			got := recvUpstream(t, capturedCh)
 			if got.path != tc.path {
 				t.Errorf("expected upstream path %s, got %s", tc.path, got.path)
 			}
@@ -1884,6 +1884,22 @@ func TestProxyHandlerListModelsJoinsPlatformIDs(t *testing.T) {
 	}
 }
 
+// recvUpstream 在超时内取回捕获到的上游请求。
+// 出站长度不对时上游可能一直不返回（读 body 等不到结尾），
+// 直接阻塞在 channel 接收上会让整包测试挂到全局超时——
+// 表现为「超时 FAIL」而不是一条清晰的断言失败，排障成本很高。
+func recvUpstream[T any](t *testing.T, ch <-chan T) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for the upstream request")
+		var zero T
+		return zero
+	}
+}
+
 // TestProxyHandler_RewritesModelByPlatformAlias 验证命中平台别名表时，
 // 出站请求体顶层 model 被改写成上游真名，其余字段原样保留。
 func TestProxyHandler_RewritesModelByPlatformAlias(t *testing.T) {
@@ -1938,8 +1954,86 @@ func TestProxyHandler_RewritesModelByPlatformAlias(t *testing.T) {
 		t.Fatalf("expected 200, got %d (%s)", w.Code, w.Body.String())
 	}
 
-	got := <-capturedCh
+	got := recvUpstream(t, capturedCh)
 	wantBody := `{"model":"deepseek-v4.1-flash-1017","stream":true,"note":"a, b"}`
+	if got.body != wantBody {
+		t.Errorf("expected upstream body %q, got %q", wantBody, got.body)
+	}
+	if got.contentLength != int64(len(wantBody)) {
+		t.Errorf("expected ContentLength %d, got %d", len(wantBody), got.contentLength)
+	}
+	if got.headerCL != strconv.Itoa(len(wantBody)) {
+		t.Errorf("expected Content-Length header %q, got %q", strconv.Itoa(len(wantBody)), got.headerCL)
+	}
+	if len(got.transferEnc) != 0 {
+		t.Errorf("expected no Transfer-Encoding upstream, got %v", got.transferEnc)
+	}
+}
+
+// TestProxyHandler_RewritesModelByPlatformAliasChunked 验证 chunked 入站请求
+// 改写后出站仍是定长请求。
+//
+// 这是 `r.TransferEncoding = nil` 唯一真正生效的场景：Go transport 里
+// TransferEncoding 的优先级高于 ContentLength，chunked 入站不清掉它，
+// 上游收到的是长度不明的流（headerCL 为空、ContentLength=-1）。
+// 少了这一行，客户端用 chunked 发送时上游会挂住。
+func TestProxyHandler_RewritesModelByPlatformAliasChunked(t *testing.T) {
+	log.SetOutput(io.Discard)
+	defer log.SetOutput(io.Discard)
+
+	type captured struct {
+		body          string
+		contentLength int64
+		headerCL      string
+		transferEnc   []string
+	}
+	capturedCh := make(chan captured, 1)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		capturedCh <- captured{
+			body:          string(b),
+			contentLength: r.ContentLength,
+			headerCL:      r.Header.Get("Content-Length"),
+			transferEnc:   r.TransferEncoding,
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer upstream.Close()
+
+	cfg := &config.Config{
+		AllowedKeys: []string{"client-key"},
+		Platforms: map[string]config.Platform{
+			"intern-ai": {
+				BaseURL: upstream.URL,
+				APIKey:  "sk-upstream",
+				ModelAliases: map[string]string{
+					"deepseek-flash": "deepseek-v4.1-flash-1017",
+				},
+			},
+		},
+		Models: map[string][]string{
+			"deepseek-flash": {"intern-ai"},
+		},
+	}
+	h := NewProxyHandler(matcher.NewMatcher(cfg), nil, nil)
+
+	body := `{"model":"deepseek-flash","stream":true}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewBufferString(body))
+	// 模拟 chunked 入站：长度未知，传输编码为 chunked。
+	req.ContentLength = -1
+	req.TransferEncoding = []string{"chunked"}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer client-key")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d (%s)", w.Code, w.Body.String())
+	}
+
+	got := recvUpstream(t, capturedCh)
+	wantBody := `{"model":"deepseek-v4.1-flash-1017","stream":true}`
 	if got.body != wantBody {
 		t.Errorf("expected upstream body %q, got %q", wantBody, got.body)
 	}
@@ -2000,7 +2094,7 @@ func TestProxyHandler_AllEndpointsRewriteModel(t *testing.T) {
 			if w.Code != http.StatusOK {
 				t.Fatalf("expected 200, got %d (%s)", w.Code, w.Body.String())
 			}
-			got := <-capturedCh
+			got := recvUpstream(t, capturedCh)
 			if !strings.Contains(got, `"model":"upstream-model"`) {
 				t.Errorf("expected upstream model rewritten, got %q", got)
 			}
@@ -2042,7 +2136,7 @@ func TestProxyHandler_NoAliasLeavesBodyUntouched(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d (%s)", w.Code, w.Body.String())
 	}
-	got := <-capturedCh
+	got := recvUpstream(t, capturedCh)
 	if got != body {
 		t.Errorf("expected body unchanged %q, got %q", body, got)
 	}
@@ -2086,7 +2180,7 @@ func TestProxyHandler_AliasMissLeavesBodyUntouched(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d (%s)", w.Code, w.Body.String())
 	}
-	got := <-capturedCh
+	got := recvUpstream(t, capturedCh)
 	if got != body {
 		t.Errorf("expected body unchanged %q, got %q", body, got)
 	}
@@ -2131,7 +2225,7 @@ func TestProxyHandler_AliasAppliesOnDefaultPlatform(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d (%s)", w.Code, w.Body.String())
 	}
-	got := <-capturedCh
+	got := recvUpstream(t, capturedCh)
 	if !strings.Contains(got, `"model":"upstream-model"`) {
 		t.Errorf("expected upstream model rewritten on default platform, got %q", got)
 	}
@@ -2177,7 +2271,7 @@ func TestProxyHandler_AliasAppliesToDuplicateModelKey(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d (%s)", w.Code, w.Body.String())
 	}
-	got := <-capturedCh
+	got := recvUpstream(t, capturedCh)
 
 	// 上游侧按同一套语义解析（最后一个非 null 生效）必须看到上游真名。
 	var parsed struct {

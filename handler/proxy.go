@@ -237,9 +237,12 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if upstreamModel, ok := platform.ModelAliases[reqBody.Model]; ok && upstreamModel != reqBody.Model {
 		newBody := modelalias.SetModel(bodyBytes, upstreamModel)
 		r.Body = io.NopCloser(bytes.NewReader(newBody))
-		// 三处长度同步缺一不可：ContentLength 字段、Content-Length 头，
-		// 以及清掉 TransferEncoding——Go transport 里 TransferEncoding 的优先级
-		// 高于 ContentLength，chunked 请求不清它，上游收到的是长度不明的流。
+		// 长度同步有两处是必须的：
+		//   - ContentLength 字段：出站 Content-Length 由它生成；
+		//   - TransferEncoding 必须清空——Go transport 里 TransferEncoding 的优先级
+		//     高于 ContentLength，chunked 请求不清它，上游收到的是长度不明的流。
+		// Content-Length 头在出站时会被 net/http 排除（reqWriteExcludeHeader），
+		// 设置它只为请求自洽、便于观测，不影响上游收到什么。
 		r.ContentLength = int64(len(newBody))
 		r.Header.Set("Content-Length", strconv.Itoa(len(newBody)))
 		r.TransferEncoding = nil
