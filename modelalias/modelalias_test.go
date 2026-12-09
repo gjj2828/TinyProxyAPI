@@ -90,3 +90,16 @@ func TestSetModel_EscapesNewValue(t *testing.T) {
 		t.Errorf("expected %q, got %q", want, string(got))
 	}
 }
+
+// TestSetModel_OldValueWithEscapes 验证旧值本身带转义序列时，
+// 偏移拼接仍精确命中整个值的字节区间（start = end - len(raw) 依赖
+// raw 是含转义的原始字节长度，这是本包最关键的不变量）。
+func TestSetModel_OldValueWithEscapes(t *testing.T) {
+	body := []byte(`{"model":"a\"b\\c","x":1}`)
+	got := SetModel(body, "new")
+
+	want := `{"model":"new","x":1}`
+	if string(got) != want {
+		t.Errorf("expected %q, got %q", want, string(got))
+	}
+}

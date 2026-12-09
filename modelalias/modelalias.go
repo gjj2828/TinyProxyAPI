@@ -18,11 +18,13 @@ import (
 // SetModel 返回把 body 顶层 model 字段的值替换为 model 后的字节。
 //
 // 以下情况原样返回 body（不改写、不报错）：
-//   - body 不是合法的 JSON；
-//   - body 的顶层不是对象；
+//   - body 的顶层不是一个合法的 JSON 对象（非法 JSON、数组、标量等）；
 //   - body 没有顶层 model 字段；
 //   - 顶层 model 的值不是字符串；
 //   - 顶层出现重复 model 键时，只替换第一个，其余原样保留。
+//
+// 注意：本包只扫顶层对象，不校验 body 尾部是否有多余内容——尾部有多余字节时
+// 仍会改写顶层 model（body 本身是否合法由上游判定）。
 //
 // 返回值可能是 body 本身（未改写时），调用方不应假设一定是新切片。
 func SetModel(body []byte, model string) []byte {
