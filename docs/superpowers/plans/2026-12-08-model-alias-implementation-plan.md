@@ -317,6 +317,7 @@ git commit -m "feat(config): add per-platform model alias table"
 > 键名大小写不敏感（`Model`/`MODEL` 也算）、`null` 值被忽略（保留此前的值）、
 > 顶层对象必须完整闭合（缺右括号/尾逗号等非法 JSON 不改写）。
 > 下方代码片段已同步为最终实现。
+> 该行为变更已获用户确认（2026-12-08，合并到 master 前）。
 
 - [ ] **Step 1: 写失败的测试**
 
