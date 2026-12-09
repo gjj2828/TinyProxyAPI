@@ -65,6 +65,10 @@ type Platform struct {
 	// RPM 是该平台每分钟允许的请求数（严格滚动 60 秒窗口）。
 	// 0 或缺省表示不限流；负数是配置错误。
 	RPM int `toml:"rpm"`
+	// ModelAliases 是该平台的上游模型名别名表：
+	// 键 = 客户端可见的模型名，值 = 上游真实模型名。
+	// 缺省为空表示不改写——请求体的 model 原样转发给上游。
+	ModelAliases map[string]string `toml:"model_aliases"`
 	// ID 是该平台在 [platforms] 中的 key，由 matcher 填充。
 	// 带 toml:"-" 以免 go-toml 把平台表里的 id key 当成配置解析。
 	ID string `toml:"-"`
@@ -152,6 +156,19 @@ func LoadConfig(path string) (*Config, error) {
 	for id, p := range cfg.Platforms {
 		if p.RPM < 0 {
 			return nil, fmt.Errorf("config: [platforms].%s.rpm must not be negative, got %d", id, p.RPM)
+		}
+	}
+
+	// 别名键与别名值都不得为空：空别名意味着「静默不改写」或「把模型名改成空」，
+	// 两者都是配置写错而非可接受的语义，必须显式报错。
+	for id, p := range cfg.Platforms {
+		for alias, upstream := range p.ModelAliases {
+			if alias == "" {
+				return nil, fmt.Errorf("config: [platforms].%s.model_aliases must not contain an empty alias key", id)
+			}
+			if upstream == "" {
+				return nil, fmt.Errorf("config: [platforms].%s.model_aliases.%s must not be empty", id, alias)
+			}
 		}
 	}
 

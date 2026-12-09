@@ -369,3 +369,118 @@ func TestLoadConfig_WrongTypeModelScalarFails(t *testing.T) {
 		}
 	}
 }
+
+// TestLoadConfig_PlatformModelAliases 验证平台的 model_aliases 被正确解析，
+// 且两种 TOML 写法（子表风格、单行 inline）都支持。
+func TestLoadConfig_PlatformModelAliases(t *testing.T) {
+	cases := []struct {
+		name    string
+		content string
+	}{
+		{
+			name: "table-style",
+			content: `
+[platforms.intern-ai]
+base_url = "https://discovery-api.intern-ai.org.cn"
+api_key = "sk-intern"
+rpm = 3
+
+[platforms.intern-ai.model_aliases]
+"deepseek-flash" = "deepseek-v4.1-flash-1017"
+`,
+		},
+		{
+			name: "inline-style",
+			content: `
+[platforms]
+"intern-ai" = { base_url = "https://discovery-api.intern-ai.org.cn", api_key = "sk-intern", rpm = 3, model_aliases = { "deepseek-flash" = "deepseek-v4.1-flash-1017" } }
+`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tmpfile, err := os.CreateTemp("", "config-*.toml")
+			if err != nil {
+				t.Fatalf("create temp file: %v", err)
+			}
+			defer os.Remove(tmpfile.Name())
+			if _, err := tmpfile.WriteString(tc.content); err != nil {
+				t.Fatalf("write temp file: %v", err)
+			}
+			tmpfile.Close()
+
+			cfg, err := LoadConfig(tmpfile.Name())
+			if err != nil {
+				t.Fatalf("LoadConfig failed: %v", err)
+			}
+			p, ok := cfg.Platforms["intern-ai"]
+			if !ok {
+				t.Fatalf("expected platform intern-ai, got %v", cfg.Platforms)
+			}
+			if p.ModelAliases["deepseek-flash"] != "deepseek-v4.1-flash-1017" {
+				t.Errorf("expected alias deepseek-flash -> deepseek-v4.1-flash-1017, got %q", p.ModelAliases["deepseek-flash"])
+			}
+			if p.RPM != 3 {
+				t.Errorf("expected rpm 3, got %d", p.RPM)
+			}
+		})
+	}
+}
+
+// TestLoadConfig_EmptyModelAliasFails 验证别名键或值为空字符串时报错，
+// 错误文本含平台 ID 与 model_aliases 段名。
+func TestLoadConfig_EmptyModelAliasFails(t *testing.T) {
+	cases := []struct {
+		name      string
+		content   string
+		wantInErr string
+	}{
+		{
+			name: "empty-key",
+			content: `
+[platforms.intern-ai]
+base_url = "https://x"
+api_key = "k"
+
+[platforms.intern-ai.model_aliases]
+"" = "deepseek-v4.1-flash-1017"
+`,
+			wantInErr: "[platforms].intern-ai.model_aliases",
+		},
+		{
+			name: "empty-value",
+			content: `
+[platforms.intern-ai]
+base_url = "https://x"
+api_key = "k"
+
+[platforms.intern-ai.model_aliases]
+"deepseek-flash" = ""
+`,
+			wantInErr: "[platforms].intern-ai.model_aliases",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tmpfile, err := os.CreateTemp("", "config-*.toml")
+			if err != nil {
+				t.Fatalf("create temp file: %v", err)
+			}
+			defer os.Remove(tmpfile.Name())
+			if _, err := tmpfile.WriteString(tc.content); err != nil {
+				t.Fatalf("write temp file: %v", err)
+			}
+			tmpfile.Close()
+
+			_, err = LoadConfig(tmpfile.Name())
+			if err == nil {
+				t.Fatal("expected LoadConfig to fail on empty model alias")
+			}
+			if !strings.Contains(err.Error(), tc.wantInErr) {
+				t.Errorf("expected error to contain %q, got %v", tc.wantInErr, err)
+			}
+		})
+	}
+}
