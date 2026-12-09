@@ -2284,3 +2284,65 @@ func TestProxyHandler_AliasAppliesToDuplicateModelKey(t *testing.T) {
 		t.Errorf("expected upstream model %q, got %q (body %q)", "upstream-model", parsed.Model, got)
 	}
 }
+
+// TestProxyHandlerLogsFinalStatusAfterInformationalResponse 验证上游先回
+// 100 Continue 再回 429 时，失败日志记的是最终状态 429。
+//
+// 复现场景：客户端带 Expect: 100-continue，代理把它透传给上游；
+// 上游先发 100 Continue（1xx 中间响应），ReverseProxy 把它转发给客户端时
+// 会先调一次 WriteHeader(100)，随后才是真正的最终状态 429。
+// 状态记录若按「首次 WriteHeader」取值，429 会被 100 顶掉，
+// 失败日志就会记出与客户端实际收到的状态不一致的假状态。
+func TestProxyHandlerLogsFinalStatusAfterInformationalResponse(t *testing.T) {
+	buf, restore := captureLog(t)
+	defer restore()
+
+	// 上游：先写 1xx 中间响应，再写最终状态 429。
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusContinue)
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"error":"rate limited"}`))
+	}))
+	defer upstream.Close()
+
+	cfg := &config.Config{
+		AllowedKeys: []string{"client-key"},
+		Platforms: map[string]config.Platform{
+			"up": {BaseURL: upstream.URL, APIKey: "sk-upstream", RPM: 60},
+		},
+		Models: map[string][]string{"m": {"up"}},
+	}
+	h := NewProxyHandler(matcher.NewMatcher(cfg), nil, nil)
+
+	// 用真实 HTTP 服务器承载代理：httptest.ResponseRecorder 只认第一次
+	// WriteHeader，表达不了「1xx 中间响应 + 最终响应」的序列。
+	proxy := httptest.NewServer(h)
+	defer proxy.Close()
+
+	req, err := http.NewRequest(http.MethodPost, proxy.URL+"/v1/chat/completions",
+		bytes.NewBufferString(`{"model":"m"}`))
+	if err != nil {
+		t.Fatalf("构造请求失败：%v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer client-key")
+	req.Header.Set("Expect", "100-continue")
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("请求失败：%v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("客户端应收到上游的最终状态 429，实际 %d", resp.StatusCode)
+	}
+
+	out := buf.String()
+	if !strings.Contains(out, "status=429") {
+		t.Errorf("失败日志应记录最终状态 429，实际：\n%s", out)
+	}
+	if strings.Contains(out, "status=100") {
+		t.Errorf("失败日志不应记录 1xx 中间响应，实际：\n%s", out)
+	}
+}

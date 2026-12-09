@@ -15,7 +15,7 @@ type requestOutcome struct {
 	endpoint   string // 客户端请求的原始路径（如 /v1/responses、/v1/alpha/search），未知时 "-"
 	model      string // 客户端请求的模型，未解析出来时 "-"
 	platformID string // 轮询选中的平台 ID，未选中时 "-"
-	status     int    // 首次 WriteHeader 的状态码；从未写响应时 0（按 200 处理）
+	status     int    // 最终响应的状态码；1xx 中间响应不计，从未写响应时 0（按 200 处理）
 	err        error  // 底层错误（限流器错误、上游连接失败等），可为 nil
 }
 
@@ -27,8 +27,9 @@ func dash(s string) string {
 	return s
 }
 
-// statusWriter 包装 http.ResponseWriter，捕获首次 WriteHeader 的状态码
+// statusWriter 包装 http.ResponseWriter，捕获最终响应的状态码
 // 写入 requestOutcome，同时把调用原样转发给底层 writer。
+// 1xx 中间响应会被转发但不计入记录值（见 WriteHeader）。
 //
 // 它刻意不实现 http.Flusher / http.Hijacker 等可选接口：
 // http.NewResponseController 在发现底层能力时会先调 Unwrap，
@@ -40,8 +41,15 @@ type statusWriter struct {
 
 // WriteHeader 只记录第一次的状态码（后续调用交给底层，记录值不变），
 // 但仍把调用转发给底层 writer。
+//
+// 1xx 中间响应不占用记录值：客户端带 Expect: 100-continue 时，上游会先回
+// 100 Continue，ReverseProxy 把它转发给客户端时先调一次 WriteHeader(100)，
+// 随后才是真正的最终响应（如上游的 429）。中间响应不是最终状态，
+// 若按「首次 WriteHeader」取值，真正的失败状态会被 100 顶掉，
+// 失败日志就会记出与客户端实际收到的状态不一致的假状态。
+// 中间响应仍原样转发给底层 writer，客户端照常收到。
 func (w *statusWriter) WriteHeader(status int) {
-	if w.outcome.status == 0 {
+	if w.outcome.status == 0 && status >= 200 {
 		w.outcome.status = status
 	}
 	w.ResponseWriter.WriteHeader(status)

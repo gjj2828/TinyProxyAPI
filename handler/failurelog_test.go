@@ -114,3 +114,52 @@ func TestLogRequestFailureFormatsFields(t *testing.T) {
 		t.Errorf("状态 0 应按 200 处理、不输出，实际：%s", buf.String())
 	}
 }
+
+// statusCodeRecorder 记录收到的全部 WriteHeader 状态码：
+// httptest.ResponseRecorder 只认第一次 WriteHeader，无法表达
+// 「先 1xx 中间响应、再最终响应」的序列，这里用一个最小实现替代。
+type statusCodeRecorder struct {
+	header http.Header
+	codes  []int
+}
+
+func (w *statusCodeRecorder) Header() http.Header { return w.header }
+
+func (w *statusCodeRecorder) Write(p []byte) (int, error) { return len(p), nil }
+
+func (w *statusCodeRecorder) WriteHeader(code int) { w.codes = append(w.codes, code) }
+
+// TestStatusWriterIgnoresInformationalStatus 验证 1xx 中间响应不占用状态记录：
+// 上游的 100 Continue 被 ReverseProxy 转发给客户端时，statusWriter 必须把它
+// 原样转发给底层 writer，但不能把它当成最终状态码记下来——
+// 否则真正失败的状态（如上游 429）会被 100 顶掉，失败日志记出假状态。
+func TestStatusWriterIgnoresInformationalStatus(t *testing.T) {
+	inner := &statusCodeRecorder{header: http.Header{}}
+	sw := &statusWriter{ResponseWriter: inner, outcome: &requestOutcome{}}
+
+	sw.WriteHeader(http.StatusContinue)
+	sw.WriteHeader(http.StatusTooManyRequests)
+
+	if got := sw.outcome.status; got != http.StatusTooManyRequests {
+		t.Errorf("1xx 中间响应不应占用状态记录，期望记录最终状态 429，实际 %d", got)
+	}
+	if len(inner.codes) != 2 || inner.codes[0] != http.StatusContinue || inner.codes[1] != http.StatusTooManyRequests {
+		t.Errorf("1xx 与最终状态都应原样转发给底层 writer，实际 %v", inner.codes)
+	}
+}
+
+// TestStatusWriterIgnoresInformationalStatusBeforeImplicit200 验证只收到
+// 1xx 中间响应、随后直接写正文时，状态按 200 记录（1xx 不算「已写响应」）。
+func TestStatusWriterIgnoresInformationalStatusBeforeImplicit200(t *testing.T) {
+	inner := &statusCodeRecorder{header: http.Header{}}
+	sw := &statusWriter{ResponseWriter: inner, outcome: &requestOutcome{}}
+
+	sw.WriteHeader(http.StatusEarlyHints)
+	if _, err := sw.Write([]byte("hello")); err != nil {
+		t.Fatalf("Write 失败：%v", err)
+	}
+
+	if got := sw.outcome.status; got != http.StatusOK {
+		t.Errorf("1xx 之后写正文应记录 200，实际 %d", got)
+	}
+}
