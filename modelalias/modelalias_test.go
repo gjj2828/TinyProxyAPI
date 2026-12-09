@@ -1,0 +1,92 @@
+// modelalias/modelalias_test.go
+package modelalias
+
+import (
+	"bytes"
+	"testing"
+)
+
+// TestSetModel_ReplacesTopLevelModel 验证顶层 model 被替换，
+// 其余字段的字节原样保留（含缩进、换行、含逗号的字符串值）。
+func TestSetModel_ReplacesTopLevelModel(t *testing.T) {
+	body := []byte("{\n  \"model\": \"deepseek-flash\",\n  \"stream\": true,\n  \"input\": [{\"role\": \"user\", \"content\": \"hi, there\"}],\n  \"note\": \"a, b\"\n}")
+	got := SetModel(body, "deepseek-v4.1-flash-1017")
+
+	want := "{\n  \"model\": \"deepseek-v4.1-flash-1017\",\n  \"stream\": true,\n  \"input\": [{\"role\": \"user\", \"content\": \"hi, there\"}],\n  \"note\": \"a, b\"\n}"
+	if string(got) != want {
+		t.Errorf("expected %q, got %q", want, string(got))
+	}
+}
+
+// TestSetModel_KeepsUnrelatedBytesUnchanged 验证除 model 值之外，
+// body 的每一个字节都与原文一致（用「删掉 model 片段后与原文逐字节比对」的方式钉住）。
+func TestSetModel_KeepsUnrelatedBytesUnchanged(t *testing.T) {
+	body := []byte("{\n  \"model\" : \"old\" ,\n  \"x\": 1,\n  \"y\": [1, 2, 3]\n}")
+	got := SetModel(body, "new")
+
+	// got 去掉被替换的那段新值后，应当与 body 去掉旧值后完全一致
+	gotStripped := bytes.Replace(got, []byte(`"new"`), []byte(`"old"`), 1)
+	if !bytes.Equal(gotStripped, body) {
+		t.Errorf("unrelated bytes changed:\n original: %q\n stripped: %q", string(body), string(gotStripped))
+	}
+}
+
+// TestSetModel_LeavesNestedModelAlone 验证嵌套结构里的 model 字段不被改动。
+func TestSetModel_LeavesNestedModelAlone(t *testing.T) {
+	body := []byte(`{"model":"old","tools":[{"model":"nested-old"}]}`)
+	got := SetModel(body, "new")
+
+	if !bytes.Contains(got, []byte(`"model":"nested-old"`)) {
+		t.Errorf("nested model must stay unchanged, got %q", string(got))
+	}
+	if !bytes.Contains(got, []byte(`"model":"new"`)) {
+		t.Errorf("top-level model must be replaced, got %q", string(got))
+	}
+}
+
+// TestSetModel_ReplacesOnlyFirstDuplicate 验证顶层重复 model 键时只替换第一个。
+func TestSetModel_ReplacesOnlyFirstDuplicate(t *testing.T) {
+	body := []byte(`{"model":"first","model":"second"}`)
+	got := SetModel(body, "new")
+
+	want := `{"model":"new","model":"second"}`
+	if string(got) != want {
+		t.Errorf("expected %q, got %q", want, string(got))
+	}
+}
+
+// TestSetModel_NoOpCases 验证各种不满足改写条件的输入都原样返回。
+func TestSetModel_NoOpCases(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+	}{
+		{name: "not-json", body: `not json at all`},
+		{name: "empty", body: ``},
+		{name: "array", body: `["model","old"]`},
+		{name: "no-model-field", body: `{"stream":true}`},
+		{name: "model-not-string", body: `{"model":123}`},
+		{name: "model-null", body: `{"model":null}`},
+		{name: "model-object", body: `{"model":{"id":"old"}}`},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := SetModel([]byte(tc.body), "new")
+			if string(got) != tc.body {
+				t.Errorf("expected body unchanged %q, got %q", tc.body, string(got))
+			}
+		})
+	}
+}
+
+// TestSetModel_EscapesNewValue 验证别名值里的引号被正确转义。
+func TestSetModel_EscapesNewValue(t *testing.T) {
+	body := []byte(`{"model":"old","x":1}`)
+	got := SetModel(body, `we"ird`)
+
+	want := `{"model":"we\"ird","x":1}`
+	if string(got) != want {
+		t.Errorf("expected %q, got %q", want, string(got))
+	}
+}
