@@ -23,7 +23,8 @@ import (
 //   - 键名先精确匹配 "model"，匹配不到再按大小写不敏感匹配（"Model"、"MODEL" 同理）；
 //   - 重复键时**最后一个**生效；
 //   - 值为 null 时被忽略（保留此前的值），与 json.Unmarshal 一致；
-//   - 值为数字/布尔/对象/数组时 json.Unmarshal 会报类型错误，整个请求非法，不改写。
+//   - 值为数字/布尔/对象/数组时 json.Unmarshal 会报类型错误，整个请求非法，不改写；
+//     重复键后出现类型错误时同样整体不改写（哪怕前面的值本身合法）。
 //
 // 以下情况原样返回 body（不改写、不报错）：
 //   - body 的顶层不是一个合法的 JSON 对象（非法 JSON、数组、标量等）；
@@ -112,7 +113,9 @@ func findModelValue(body []byte) (int, int, bool) {
 			continue
 		default:
 			// 数字/布尔/对象/数组：json.Unmarshal 会报类型错误，整个请求非法，
-			// 不改写。
+			// 不改写。注意：重复键后出现类型错误时也是整体不改写，
+			// 与 json.Unmarshal「报错但已保留前值」的细节差异不影响
+			// handler 路径（那里先用 json.Unmarshal 解析，非法即 400）。
 			typeErr = true
 		}
 	}
