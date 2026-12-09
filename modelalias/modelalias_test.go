@@ -3,6 +3,7 @@ package modelalias
 
 import (
 	"bytes"
+	"encoding/json"
 	"testing"
 )
 
@@ -44,14 +45,47 @@ func TestSetModel_LeavesNestedModelAlone(t *testing.T) {
 	}
 }
 
-// TestSetModel_ReplacesOnlyFirstDuplicate 验证顶层重复 model 键时只替换第一个。
-func TestSetModel_ReplacesOnlyFirstDuplicate(t *testing.T) {
+// TestSetModel_ReplacesLastDuplicate 验证顶层重复 model 键时替换**最后一个**。
+//
+// 语义必须与 json.Unmarshal 对齐：调用方解析 model 名用的就是 json.Unmarshal，
+// 它在重复键时保留最后一个。若改写第一个，别名查找会命中最后一个的值、
+// 被改写的却是第一个的值，上游仍看到旧名——改写等于不生效。
+func TestSetModel_ReplacesLastDuplicate(t *testing.T) {
 	body := []byte(`{"model":"first","model":"second"}`)
 	got := SetModel(body, "new")
 
-	want := `{"model":"new","model":"second"}`
+	want := `{"model":"first","model":"new"}`
 	if string(got) != want {
 		t.Errorf("expected %q, got %q", want, string(got))
+	}
+}
+
+// TestSetModel_DuplicateMatchesUnmarshal 验证重复 model 键时，
+// 被改写的那个键的值与 json.Unmarshal 解析出来的 model 名一致——
+// 这正是别名查找所用的值，两者必须指向同一个键。
+func TestSetModel_DuplicateMatchesUnmarshal(t *testing.T) {
+	body := []byte(`{"model":"first","model":"second"}`)
+
+	var parsed struct {
+		Model string `json:"model"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		t.Fatalf("unmarshal failed: %v", err)
+	}
+	if parsed.Model != "second" {
+		t.Fatalf("precondition failed: json.Unmarshal model = %q, want %q", parsed.Model, "second")
+	}
+
+	got := SetModel(body, "upstream-name")
+
+	var after struct {
+		Model string `json:"model"`
+	}
+	if err := json.Unmarshal(got, &after); err != nil {
+		t.Fatalf("unmarshal of rewritten body failed: %v", err)
+	}
+	if after.Model != "upstream-name" {
+		t.Errorf("effective model after rewrite = %q, want %q (got %q)", after.Model, "upstream-name", string(got))
 	}
 }
 

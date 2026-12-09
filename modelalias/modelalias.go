@@ -21,7 +21,11 @@ import (
 //   - body 的顶层不是一个合法的 JSON 对象（非法 JSON、数组、标量等）；
 //   - body 没有顶层 model 字段；
 //   - 顶层 model 的值不是字符串；
-//   - 顶层出现重复 model 键时，只替换第一个，其余原样保留。
+//   - 顶层出现重复 model 键时，只改写**最后一个**（与 json.Unmarshal 语义一致）。
+//
+// 重复键取最后一个是刻意为之：调用方解析 model 名用的也是 json.Unmarshal，
+// 它在重复键时保留最后一个。若改写第一个，别名查找会命中最后一个的值、
+// 被改写的却是第一个的值，上游仍看到旧名——改写等于不生效。
 //
 // 注意：本包只扫顶层对象，不校验 body 尾部是否有多余内容——尾部有多余字节时
 // 仍会改写顶层 model（body 本身是否合法由上游判定）。
@@ -52,7 +56,7 @@ func SetModel(body []byte, model string) []byte {
 //   - 用 json.Decoder 逐 token 扫顶层对象的每个成员；
 //   - 每个成员的值用 json.RawMessage 接收，拿到的是**原始字节**（含引号等转义）；
 //   - 解码完该值后 dec.InputOffset() 指向值末尾，减去 raw 的长度即值起点；
-//   - 只取第一个命中的 model（重复键只改第一个）。
+//   - 顶层出现重复 model 键时取**最后一个**（与 json.Unmarshal 语义一致）。
 func findModelValue(body []byte) (int, int, bool) {
 	dec := json.NewDecoder(bytes.NewReader(body))
 
@@ -66,6 +70,8 @@ func findModelValue(body []byte) (int, int, bool) {
 		return 0, 0, false
 	}
 
+	var start, end int
+	found := false
 	for dec.More() {
 		keyTok, err := dec.Token()
 		if err != nil {
@@ -83,16 +89,18 @@ func findModelValue(body []byte) (int, int, bool) {
 			continue
 		}
 		// 值不是字符串（数字/null/对象/数组）时不改写。
+		// 重复键时以最后一个为准：它才是 json.Unmarshal 保留的那个。
 		if len(raw) == 0 || raw[0] != '"' {
-			return 0, 0, false
+			start, end, found = 0, 0, false
+			continue
 		}
-		end := int(dec.InputOffset())
-		start := end - len(raw)
-		if start < 0 || end > len(body) {
-			return 0, 0, false
+		e := int(dec.InputOffset())
+		s := e - len(raw)
+		if s < 0 || e > len(body) {
+			start, end, found = 0, 0, false
+			continue
 		}
-		// 只返回第一个命中的 model：重复键只改第一个。
-		return start, end, true
+		start, end, found = s, e, true
 	}
-	return 0, 0, false
+	return start, end, found
 }
