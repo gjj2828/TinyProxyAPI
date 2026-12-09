@@ -87,6 +87,37 @@ platform = "openai"
 - **失败日志**：所有非 2xx 响应（含上游 4xx/5xx、本地 401/404/400）都会在普通运行日志中记录协议、模型、platform 与状态码；成功请求不记录。该失败日志与「记录请求到文件」功能相互独立，不复制请求正文。RPM 限流器内部错误返回 503；客户端在等待期间取消时不写任何 HTTP 响应。
 - **`GET /v1/models` 的 `owned_by`**：多平台模型的 `owned_by` 返回按配置顺序逗号连接的全部候选 platform ID（如 `agnes,agnes-01,agnes-02`）；单平台模型不变。
 
+### 上游模型名改写（模型别名）
+
+同一个客户端模型名打到不同上游时，各上游的真实模型名可能不同。
+平台可以声明「客户端模型名 → 上游真实模型名」的别名表，代理在转发前
+把请求体顶层的 `model` 字段改写成上游真名——客户端（Codex CLI、SDK 等）
+看到的名字保持不变，不用跟着上游改名。
+
+```toml
+[platforms.intern-ai]
+base_url = "https://discovery-api.intern-ai.org.cn"
+api_key = "your-intern-ai-key"
+
+[platforms.intern-ai.model_aliases]
+"deepseek-flash" = "deepseek-v4.1-flash-1017"
+
+[models]
+"deepseek-flash" = "intern-ai"
+```
+
+- **别名表挂在平台下**，只影响路由到该平台的请求。轮询到哪个平台就用哪个平台的别名表。
+- **别名查找与路由来源无关**：协议覆盖（`[models.<protocol>]`）、通用映射（`[models]`）、
+  默认平台兜底（`[default].platform`）三条路径都吃同一份别名表。
+- **未命中不改写**：别名表里没有该模型名、或新旧同名时，请求体原样转发，不报错。
+  没配 `model_aliases` 的平台行为与该功能上线前完全一致。
+- **只改顶层 `model` 字段**，其余字段逐字节原样保留；六个端点
+  （`/v1/responses`、`/v1/responses/input_tokens`、`/v1/alpha/search`、
+  `/v1/chat/completions`、`/v1/messages`、`/v1/messages/count_tokens`）统一适用。
+- **响应体不改写**：上游返回的 `"model":"deepseek-v4.1-flash-1017"` 原样给客户端。
+  `GET /v1/models` 列出的也是客户端可见名，不暴露上游真名。
+- **请求日志记的是原始入站 body**（客户端发的名字），改写只发生在出站方向。
+
 > ⚠️ **TOML 坑**：`allowed_keys` 是顶层 key，必须放在**所有 `[table]` 之前**。
 > 如果写在 `[default]` 之后，它会被归入 `[default]` 表，但由于 `DefaultConfig` 结构体没有 `AllowedKeys` 字段，这个值会被**静默忽略**，导致所有客户端 key 都被白名单拒绝、代理返回 401 `invalid api key`。
 

@@ -85,6 +85,46 @@ The mapping values in `[models]` and `[models.<protocol>]` accept two forms:
 - **Failure logging**: every non-2xx response (upstream 4xx/5xx and local 401/404/400 alike) is recorded in the regular runtime log with the protocol, model, platform and status code; successful requests are not logged. This failure log is independent of the "record requests to file" feature and does not copy request bodies. RPM rate-limiter internal errors return 503; when a client cancels while waiting, no HTTP response is written.
 - **`owned_by` for `GET /v1/models`**: for a multi-platform model, `owned_by` returns all candidate platform IDs comma-separated in configured order (e.g. `agnes,agnes-01,agnes-02`); single-platform models are unchanged.
 
+### Upstream Model Name Rewriting (Model Aliases)
+
+The same client-side model name may map to different real model names on
+different upstreams. A platform can declare an alias table
+"client model name -> upstream real model name"; the proxy rewrites the
+top-level `model` field of the request body before forwarding, so clients
+(Codex CLI, SDKs, ...) keep using a stable name and never need to track
+upstream renames.
+
+```toml
+[platforms.intern-ai]
+base_url = "https://discovery-api.intern-ai.org.cn"
+api_key = "your-intern-ai-key"
+
+[platforms.intern-ai.model_aliases]
+"deepseek-flash" = "deepseek-v4.1-flash-1017"
+
+[models]
+"deepseek-flash" = "intern-ai"
+```
+
+- **The alias table lives under the platform** and only affects requests routed to
+  that platform. With round-robin, whichever platform is picked uses that
+  platform's table.
+- **Alias lookup is independent of the routing source**: protocol overrides
+  (`[models.<protocol>]`), the generic map (`[models]`) and the default-platform
+  fallback (`[default].platform`) all use the same per-platform table.
+- **A miss is not an error**: if the model is not in the table, or the mapped name
+  equals the original, the body is forwarded unchanged. Platforms without
+  `model_aliases` behave exactly as before this feature existed.
+- **Only the top-level `model` field is rewritten**; every other byte of the body
+  is preserved. It applies to all six endpoints (`/v1/responses`,
+  `/v1/responses/input_tokens`, `/v1/alpha/search`, `/v1/chat/completions`,
+  `/v1/messages`, `/v1/messages/count_tokens`).
+- **Responses are not rewritten**: the upstream `"model":"deepseek-v4.1-flash-1017"`
+  reaches the client as-is. `GET /v1/models` also lists client-visible names and
+  never exposes upstream names.
+- **The request log records the original inbound body** (the name the client
+  sent); the rewrite happens only on the outbound side.
+
 > ⚠️ **TOML Gotcha**: `allowed_keys` is a top-level key and must be placed **before all `[table]` sections**.
 > If placed after `[default]`, it gets grouped into the `[default]` table, but since the `DefaultConfig` struct has no `AllowedKeys` field, the value is **silently ignored**, causing all client keys to be rejected by the whitelist and the proxy returns 401 `invalid api key`.
 

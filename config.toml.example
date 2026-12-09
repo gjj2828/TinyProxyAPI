@@ -23,6 +23,20 @@ platform = "openai"
 "anthropic" = { base_url = "https://api.anthropic.com", api_key = "sk-ant-your-anthropic-key" }
 "relay"     = { base_url = "https://your-relay.example.com", api_key = "sk-your-relay-key" }
 
+# 可选：model_aliases = 该平台的「客户端模型名 → 上游真实模型名」别名表。
+# 客户端请求的模型名在 [models] 里命中、路由到本平台后，转发前会把请求体
+# 顶层的 model 字段改写成这里的值。客户端看到的名字保持不变。
+# 键 = 客户端可见的模型名，值 = 上游真实模型名。
+# 未命中、或新旧同名时原样转发；别名表只影响本平台。
+# 需要时取消注释并换成你自己的映射：
+#
+# [platforms.intern-ai]
+# base_url = "https://discovery-api.intern-ai.org.cn"
+# api_key = "your-intern-ai-key"
+#
+# [platforms.intern-ai.model_aliases]
+# "deepseek-flash" = "deepseek-v4.1-flash-1017"
+
 # 通用映射：model -> platform，请求未按协议特别指定时使用这里的平台。
 #
 # 支持的协议由客户端请求的端点决定，并按原格式透传到上游同名端点：
