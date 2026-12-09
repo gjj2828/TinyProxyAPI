@@ -138,12 +138,14 @@ func SetModel(body []byte, model string) []byte
 
 只处理**顶层** `model` 字段，嵌套结构里的 `model` 不动。
 
-顶层出现**重复 `model` 键**（JSON 病态但合法）时，只替换**第一个**，其余原样保留。
+顶层出现**重复 `model` 键**（JSON 病态但合法）时，只替换**最后一个**，其余原样保留。
 
 替换用的新值经 `json.Marshal` 转义，因此别名值里含引号或特殊字符也是安全的。
 
-注意「重复 `model` 键只替换第一个」这条规则要求实现**只取第一个命中的偏移区间**，
-而不是把所有命中区间都替换掉。
+注意「重复 `model` 键只替换最后一个」这条规则不是随手挑的：调用方解析 `model`
+名用的是 `json.Unmarshal`，它在重复键时保留**最后一个**。若改写第一个，
+别名查找会命中最后一个的值、被改写的却是第一个的值，上游仍看到旧名——
+改写等于不生效。因此改写目标必须与 `json.Unmarshal` 的取值语义一致。
 
 ### `handler`：接线
 
@@ -176,7 +178,7 @@ func SetModel(body []byte, model string) []byte
 | body 不是 JSON 对象 | 原样转发，不报错 |
 | body 没有顶层 `model` | 原样转发，不报错 |
 | 顶层 `model` 不是字符串 | 原样转发，不报错 |
-| 顶层 `model` 重复出现 | 只替换第一个 |
+| 顶层 `model` 重复出现 | 只替换最后一个（与 `json.Unmarshal` 取值一致） |
 
 六个已支持端点统一适用（`model` 字段位置一致）：
 `/v1/responses`、`/v1/responses/input_tokens`、`/v1/alpha/search`、
@@ -207,7 +209,7 @@ func SetModel(body []byte, model string) []byte
 - 顶层 `model` 被替换，其余字段字节原样保留（含缩进、换行、含逗号的字符串值）。
 - 嵌套结构里的 `model` 不被改动。
 - 非 JSON 对象 / 缺顶层 `model` / `model` 非字符串 → 原样返回。
-- 重复 `model` 键 → 只替换第一个。
+- 重复 `model` 键 → 只替换最后一个（与 `json.Unmarshal` 取值一致）。
 - 别名值含引号等特殊字符 → 正确转义。
 
 ### `handler`

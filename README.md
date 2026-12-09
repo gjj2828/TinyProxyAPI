@@ -19,6 +19,7 @@ TinyProxyAPI 的核心优势在于**透传**——除了必须替换的 Header �
 - **多协议** - 支持 `responses`（`/v1/responses`、`/v1/responses/input_tokens`、`/v1/alpha/search`）、`openai`（`/v1/chat/completions`）、`anthropic`（`/v1/messages`、`/v1/messages/count_tokens`）三种协议端点，请求按原格式透传到上游同名端点
 - **灵活路由** - 模型名全量匹配，通过 TOML 配置；可按协议覆盖，让同一模型在不同协议下走不同平台
 - **平台抽象** - 同一平台的多个模型共享 base_url 和 api_key
+- **模型别名** - 可为平台声明「客户端模型名 → 上游真实模型名」，转发前自动改写请求体的顶层 `model` 字段，客户端可见名不变
 - **平台限流** - 可选为平台配置 `rpm`（每分钟请求数）；超额的请求在代理内部排队，不会返回 429
 - **热重载** - 改完 `config.toml` 保存即生效（基于 fsnotify 跨平台监听）；Linux/Mac 也可发 SIGHUP 触发
 - **自动初始化** - 未检测到配置文件时自动生成默认 `config.toml`，并调起关联编辑器引导配置
@@ -111,6 +112,7 @@ api_key = "your-intern-ai-key"
   默认平台兜底（`[default].platform`）三条路径都吃同一份别名表。
 - **未命中不改写**：别名表里没有该模型名、或新旧同名时，请求体原样转发，不报错。
   没配 `model_aliases` 的平台行为与该功能上线前完全一致。
+- **配置校验**：别名表里出现空键或空值时，配置加载直接失败并报错，不会静默忽略。
 - **只改顶层 `model` 字段**，其余字段逐字节原样保留；六个端点
   （`/v1/responses`、`/v1/responses/input_tokens`、`/v1/alpha/search`、
   `/v1/chat/completions`、`/v1/messages`、`/v1/messages/count_tokens`）统一适用。

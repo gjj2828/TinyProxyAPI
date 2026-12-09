@@ -17,6 +17,7 @@ Different API proxy providers offer different model routing options at different
 - **Multi-Protocol** - Supports `responses` (`/v1/responses`, `/v1/responses/input_tokens`, `/v1/alpha/search`), `openai` (`/v1/chat/completions`), and `anthropic` (`/v1/messages`, `/v1/messages/count_tokens`) endpoints, forwarding each request unchanged to the same upstream endpoint
 - **Flexible Routing** - Full model name matching via TOML configuration; per-protocol override lets the same model route to different platforms per protocol
 - **Platform Abstraction** - Multiple models on the same platform share base_url and api_key
+- **Model Aliases** - Optionally declare a "client model name -> upstream real model name" table per platform; the top-level `model` field of the request body is rewritten before forwarding while the client-visible name stays unchanged
 - **Platform Rate Limit** - Optionally set `rpm` (requests per minute) per platform; excess requests queue inside the proxy instead of getting a 429
 - **Hot Reload** - Changes to `config.toml` take effect on save (via cross-platform fsnotify); Linux/Mac can also trigger with SIGHUP
 - **Auto-Initialization** - Automatically creates a default `config.toml` if missing and opens it in your editor
@@ -115,6 +116,8 @@ api_key = "your-intern-ai-key"
 - **A miss is not an error**: if the model is not in the table, or the mapped name
   equals the original, the body is forwarded unchanged. Platforms without
   `model_aliases` behave exactly as before this feature existed.
+- **Config validation**: an empty alias key or value makes config loading fail
+  with an error instead of being silently ignored.
 - **Only the top-level `model` field is rewritten**; every other byte of the body
   is preserved. It applies to all six endpoints (`/v1/responses`,
   `/v1/responses/input_tokens`, `/v1/alpha/search`, `/v1/chat/completions`,

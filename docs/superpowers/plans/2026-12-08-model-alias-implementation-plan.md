@@ -301,13 +301,18 @@ git commit -m "feat(config): add per-platform model alias table"
 
 **Interfaces:**
 - Consumes: 无
-- Produces: `modelalias.SetModel(body []byte, model string) []byte` —— 返回把 body 顶层 `model` 字段值替换为 `model` 后的字节。body 不是 JSON 对象、没有顶层 `model`、顶层 `model` 不是字符串、或遇到任何异常情况时，**原样返回 body**（不改写、不 panic）。顶层出现重复 `model` 键时只替换第一个。
+- Produces: `modelalias.SetModel(body []byte, model string) []byte` —— 返回把 body 顶层 `model` 字段值替换为 `model` 后的字节。body 不是 JSON 对象、没有顶层 `model`、顶层 `model` 不是字符串、或遇到任何异常情况时，**原样返回 body**（不改写、不 panic）。顶层出现重复 `model` 键时只替换**最后一个**（与 `json.Unmarshal` 取值一致——见下方「实现约束」的补充说明）。
 
 **实现约束（已实测验证，务必遵守）：**
 
 - **不要用「收集字段再重新序列化」的做法**。实测那种做法会丢掉缩进与换行：122 字节的 pretty body 重建后变 105 字节，「其余字段原样保留」的承诺不成立。
 - 用 `json.Decoder` 逐 token 扫顶层对象，对每个成员用 `json.RawMessage` 取到值的**原始字节**，再用 `dec.InputOffset()` 定位该值在 body 中的字节区间（`start = end - len(raw)`），**只替换该区间**，其余字节一个不动。
 - `dec.InputOffset()` 返回 `int64`，与 `len(raw)` 相减要显式转 `int`。
+
+> **实施期补充（Task 3 评审后修订）**：本计划原稿写的是「重复 `model` 键只替换第一个」，
+> 实现后被推翻，改为**替换最后一个**。原因：调用方解析 `model` 名用的是 `json.Unmarshal`，
+> 它在重复键时保留最后一个。若改写第一个，别名查找命中最后一个的值、被改写的却是
+> 第一个的值，上游仍看到旧名——改写等于不生效。下方代码片段已同步为最终实现。
 
 - [ ] **Step 1: 写失败的测试**
 
@@ -360,12 +365,13 @@ func TestSetModel_LeavesNestedModelAlone(t *testing.T) {
 	}
 }
 
-// TestSetModel_ReplacesOnlyFirstDuplicate 验证顶层重复 model 键时只替换第一个。
-func TestSetModel_ReplacesOnlyFirstDuplicate(t *testing.T) {
+// TestSetModel_ReplacesLastDuplicate 验证顶层重复 model 键时替换最后一个
+// （与 json.Unmarshal 语义一致：它保留重复键中的最后一个）。
+func TestSetModel_ReplacesLastDuplicate(t *testing.T) {
 	body := []byte(`{"model":"first","model":"second"}`)
 	got := SetModel(body, "new")
 
-	want := `{"model":"new","model":"second"}`
+	want := `{"model":"first","model":"new"}`
 	if string(got) != want {
 		t.Errorf("expected %q, got %q", want, string(got))
 	}
@@ -442,11 +448,17 @@ import (
 // SetModel 返回把 body 顶层 model 字段的值替换为 model 后的字节。
 //
 // 以下情况原样返回 body（不改写、不报错）：
-//   - body 不是合法的 JSON；
-//   - body 的顶层不是对象；
+//   - body 的顶层不是一个合法的 JSON 对象（非法 JSON、数组、标量等）；
 //   - body 没有顶层 model 字段；
 //   - 顶层 model 的值不是字符串；
-//   - 顶层出现重复 model 键时，只替换第一个，其余原样保留。
+//   - 顶层出现重复 model 键时，只改写**最后一个**（与 json.Unmarshal 语义一致）。
+//
+// 重复键取最后一个是刻意为之：调用方解析 model 名用的也是 json.Unmarshal，
+// 它在重复键时保留最后一个。若改写第一个，别名查找会命中最后一个的值、
+// 被改写的却是第一个的值，上游仍看到旧名——改写等于不生效。
+//
+// 注意：本包只扫顶层对象，不校验 body 尾部是否有多余内容——尾部有多余字节时
+// 仍会改写顶层 model（body 本身是否合法由上游判定）。
 //
 // 返回值可能是 body 本身（未改写时），调用方不应假设一定是新切片。
 func SetModel(body []byte, model string) []byte {
@@ -474,7 +486,7 @@ func SetModel(body []byte, model string) []byte {
 //   - 用 json.Decoder 逐 token 扫顶层对象的每个成员；
 //   - 每个成员的值用 json.RawMessage 接收，拿到的是**原始字节**（含引号等转义）；
 //   - 解码完该值后 dec.InputOffset() 指向值末尾，减去 raw 的长度即值起点；
-//   - 只取第一个命中的 model（重复键只改第一个）。
+//   - 顶层出现重复 model 键时取**最后一个**（与 json.Unmarshal 语义一致）。
 func findModelValue(body []byte) (int, int, bool) {
 	dec := json.NewDecoder(bytes.NewReader(body))
 
@@ -488,6 +500,8 @@ func findModelValue(body []byte) (int, int, bool) {
 		return 0, 0, false
 	}
 
+	var start, end int
+	found := false
 	for dec.More() {
 		keyTok, err := dec.Token()
 		if err != nil {
@@ -505,18 +519,20 @@ func findModelValue(body []byte) (int, int, bool) {
 			continue
 		}
 		// 值不是字符串（数字/null/对象/数组）时不改写。
+		// 重复键时以最后一个为准：它才是 json.Unmarshal 保留的那个。
 		if len(raw) == 0 || raw[0] != '"' {
-			return 0, 0, false
+			start, end, found = 0, 0, false
+			continue
 		}
-		end := int(dec.InputOffset())
-		start := end - len(raw)
-		if start < 0 || end > len(body) {
-			return 0, 0, false
+		e := int(dec.InputOffset())
+		s := e - len(raw)
+		if s < 0 || e > len(body) {
+			start, end, found = 0, 0, false
+			continue
 		}
-		// 只返回第一个命中的 model：重复键只改第一个。
-		return start, end, true
+		start, end, found = s, e, true
 	}
-	return 0, 0, false
+	return start, end, found
 }
 ```
 
