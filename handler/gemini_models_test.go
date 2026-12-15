@@ -105,7 +105,9 @@ func TestGeminiModelsPaging(t *testing.T) {
 	for i := 0; i < 1001; i++ {
 		models[fmt.Sprintf("m%04d", i)] = []string{"p"}
 	}
-	h := NewProxyHandler(matcher.NewMatcher(rrConfig(nil, models)), nil, nil)
+	rec := &hitRecorder{}
+	upstream := newUpstream(t, "p", rec, http.StatusOK)
+	h := NewProxyHandler(matcher.NewMatcher(rrConfig(map[string]config.Platform{"p": {BaseURL: upstream.URL, APIKey: "upstream-key", RPM: 1}}, models)), nil, nil)
 	limit := &fakeLimiter{}
 	h.limiters = limit
 	for _, tc := range []struct {
@@ -122,6 +124,9 @@ func TestGeminiModelsPaging(t *testing.T) {
 	}
 	if limit.acquires != 0 {
 		t.Fatal(limit.acquires)
+	}
+	if hits := rec.count("p"); hits != 0 {
+		t.Fatalf("列表请求不应访问上游，实际命中 %d 次", hits)
 	}
 	for _, q := range []string{"pageSize=-1", "pageSize=x", "pageToken=x", "pageToken=1001"} {
 		w := gemRequest(h, "/v1beta/models?key=client-key&"+q, "")
