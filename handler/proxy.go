@@ -27,6 +27,7 @@ const (
 	protocolResponses = "responses"
 	protocolOpenAI    = "openai"
 	protocolAnthropic = "anthropic"
+	protocolGemini    = "gemini"
 )
 
 // 客户端未携带 anthropic-version 时补的默认版本。
@@ -108,6 +109,12 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// （/v1/responses 与 /v1/alpha/search 都属 responses）。
 	if r.URL.Path != "" {
 		outcome.endpoint = r.URL.Path
+	}
+
+	if r.Method == http.MethodGet && (r.URL.Path == "/v1beta/models" || (r.URL.Path == "/v1/models" && hasGeminiCredential(r))) {
+		outcome.protocol = protocolGemini
+		handleGeminiModels(sw, r, h.currentMatcher())
+		return
 	}
 
 	// Handle GET /v1/models
