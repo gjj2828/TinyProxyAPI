@@ -36,7 +36,7 @@ Different API proxy providers offer different model routing options at different
 - **Log Window** - View program runtime logs, with optional auto-show on startup
 - **Request Debug Log** - Optionally enabled from the tray menu; appends every incoming client request (headers + raw body) to a separate file, off by default and never remembered across restarts
 
-> **Supported endpoints**: `/v1/responses`, `/v1/responses/input_tokens` (OpenAI Responses API, used by Codex), `/v1/alpha/search` (Codex standalone web search), `/v1/chat/completions` (OpenAI Chat Completions API), and `/v1/messages`, `/v1/messages/count_tokens` (Anthropic Messages API). Requests are forwarded unchanged to the same upstream endpoint, with only Host and auth headers replaced (Anthropic uses `x-api-key` automatically); when a platform declares a model alias table, the top-level `model` of the request body is rewritten to the upstream real name.
+> **Supported endpoints**: `/v1/responses`, `/v1/responses/input_tokens` (OpenAI Responses API, used by Codex), `/v1/alpha/search` (Codex standalone web search), `/v1/chat/completions` (OpenAI Chat Completions API), and `/v1/messages`, `/v1/messages/count_tokens` (Anthropic Messages API), plus `POST /v1/models/{model}:{action}` and `POST /v1beta/models/{model}:{action}` (Gemini native model operations). Requests are forwarded unchanged to the same upstream endpoint, with only Host and auth headers replaced (Anthropic uses `x-api-key` automatically); when a platform declares a model alias table, the original protocols rewrite the top-level `model` in the body and Gemini rewrites the model segment in the URL.
 
 ## Quick Start
 
@@ -71,7 +71,7 @@ platform = "openai"
 ```
 
 > **Protocol note**: the client endpoint determines the protocol, and the request is forwarded unchanged to the same upstream endpoint —
-> `POST /v1/responses`, `POST /v1/responses/input_tokens`, `POST /v1/alpha/search` → `responses`, `POST /v1/chat/completions` → `openai`, `POST /v1/messages`, `POST /v1/messages/count_tokens` → `anthropic`.
+> `POST /v1/responses`, `POST /v1/responses/input_tokens`, `POST /v1/alpha/search` → `responses`, `POST /v1/chat/completions` → `openai`, `POST /v1/messages`, `POST /v1/messages/count_tokens` → `anthropic`, and `POST /v1/models/{model}:{action}` and `POST /v1beta/models/{model}:{action}` → `gemini`.
 > Routing matches `(protocol, model) → platform`: first `[models.<protocol>]`, then `[models]`, then the `[default].platform` fallback.
 > So the same model name can point to different platforms across protocols. When forwarding to an Anthropic upstream the proxy uses `x-api-key` (adding a default `anthropic-version` if missing) and never leaks client credentials.
 

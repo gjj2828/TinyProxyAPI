@@ -38,7 +38,7 @@ TinyProxyAPI 的核心优势在于**透传**——除了必须替换的 Header �
 - **日志窗口** - 可查看程序运行日志，支持启动时自动显示
 - **请求调试记录** - 托盘菜单可开启，把收到的客户端请求（请求头 + 原始请求体）追加写入独立文件，默认关闭且不记住状态
 
-> **支持的端点**：`/v1/responses`、`/v1/responses/input_tokens`（OpenAI Responses API，Codex 使用）、`/v1/alpha/search`（Codex standalone 联网搜索）、`/v1/chat/completions`（OpenAI Chat Completions API）、`/v1/messages`、`/v1/messages/count_tokens`（Anthropic Messages API）。请求按原格式透传到上游同名端点，代理仅替换 Host 与鉴权头（Anthropic 自动使用 `x-api-key`）；若平台配置了模型别名表，请求体顶层 `model` 会被改写成上游真名。
+> **支持的端点**：`/v1/responses`、`/v1/responses/input_tokens`（OpenAI Responses API，Codex 使用）、`/v1/alpha/search`（Codex standalone 联网搜索）、`/v1/chat/completions`（OpenAI Chat Completions API）、`/v1/messages`、`/v1/messages/count_tokens`（Anthropic Messages API），以及 `POST /v1/models/{model}:{action}`、`POST /v1beta/models/{model}:{action}`（Gemini 原生模型操作）。请求按原格式透传到上游同名端点，代理仅替换 Host 与鉴权头（Anthropic 自动使用 `x-api-key`）；若平台配置了模型别名表，旧协议改写请求体顶层 `model`，Gemini 改写 URL 中的模型段。
 
 ## 快速开始
 
@@ -73,7 +73,7 @@ platform = "openai"
 ```
 
 > **协议说明**：客户端请求的端点决定协议，并按原格式透传到上游同名端点——
-> `POST /v1/responses`、`POST /v1/responses/input_tokens`、`POST /v1/alpha/search` → `responses`；`POST /v1/chat/completions` → `openai`；`POST /v1/messages`、`POST /v1/messages/count_tokens` → `anthropic`。
+> `POST /v1/responses`、`POST /v1/responses/input_tokens`、`POST /v1/alpha/search` → `responses`；`POST /v1/chat/completions` → `openai`；`POST /v1/messages`、`POST /v1/messages/count_tokens` → `anthropic`；`POST /v1/models/{model}:{action}` 和 `POST /v1beta/models/{model}:{action}` → `gemini`。
 > 路由按「(协议, 模型) → 平台」匹配：先查 `[models.<协议>]`，再查 `[models]`，最后回退 `[default].platform`。
 > 因此同名模型在不同协议下可以指向不同平台。向 Anthropic 上游转发时会自动使用 `x-api-key`（并在缺失时补默认 `anthropic-version`），不会泄露客户端凭证。
 

@@ -10,6 +10,9 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -17,13 +20,19 @@ import (
 )
 
 func TestGeminiProxyForward(t *testing.T) {
+	var upstreamHost string
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		b, _ := io.ReadAll(r.Body)
-		if r.URL.RequestURI() != "/relay/v1beta/models/real:generateContent?alt=sse" || string(b) != `{"nested":{"model":"fast"}}` || r.Header.Get("x-goog-api-key") != "up-key" || r.Header.Get("Authorization") != "" || r.Header.Get("x-api-key") != "" {
+		if r.URL.RequestURI() != "/relay/v1beta/models/real:generateContent?alt=sse" || string(b) != `{"nested":{"model":"fast"}}` || r.Host != upstreamHost || len(r.Header.Values("x-goog-api-key")) != 1 || r.Header.Get("x-goog-api-key") != "up-key" || len(r.Header.Values("Authorization")) != 0 || len(r.Header.Values("x-api-key")) != 0 {
 			t.Errorf("unexpected upstream request: %s %s %v", r.URL.RequestURI(), b, r.Header)
 		}
 	}))
 	defer upstream.Close()
+	u, err := url.Parse(upstream.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upstreamHost = u.Host
 	cfg := rrConfig(map[string]config.Platform{"p": {BaseURL: upstream.URL + "/relay", APIKey: "up-key", ModelAliases: map[string]string{"fast": "real"}}}, map[string][]string{"fast": {"p"}})
 	h := NewProxyHandler(matcher.NewMatcher(cfg), nil, nil)
 	r := httptest.NewRequest("POST", "/v1beta/models/fast:generateContent?key=client-key&alt=sse", strings.NewReader(`{"nested":{"model":"fast"}}`))
@@ -91,9 +100,10 @@ func TestGeminiProxyOperations(t *testing.T) {
 		{"v1beta", "future2", "raw", true},
 	} {
 		t.Run(tc.version+tc.action, func(t *testing.T) {
-			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var up *httptest.Server
+			up = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				b, _ := io.ReadAll(r.Body)
-				if string(b) != tc.body || r.URL.Path != "/"+tc.version+"/models/fast:"+tc.action || r.Header.Get("x-goog-api-key") != "up-key" {
+				if string(b) != tc.body || r.URL.Path != "/"+tc.version+"/models/fast:"+tc.action || r.Header.Get("x-goog-api-key") != "up-key" || len(r.Header.Values("x-goog-api-key")) != 1 || len(r.Header.Values("Authorization")) != 0 || len(r.Header.Values("x-api-key")) != 0 || r.Host != strings.TrimPrefix(up.URL, "http://") {
 					t.Errorf("unexpected %s %q %v", r.URL.Path, b, r.Header)
 				}
 			}))
@@ -105,6 +115,8 @@ func TestGeminiProxyOperations(t *testing.T) {
 				uri += "?key=client-key"
 			}
 			r := httptest.NewRequest("POST", uri, strings.NewReader(tc.body))
+			r.Header.Set("Authorization", "Bearer bad")
+			r.Header.Set("x-api-key", "bad")
 			if !tc.query {
 				r.Header.Set("x-goog-api-key", "client-key")
 			}
@@ -307,5 +319,31 @@ func TestGeminiProxyErrorBoundaries(t *testing.T) {
 	}
 	if limit.acquires != 0 {
 		t.Fatal(limit.acquires)
+	}
+}
+
+func TestGeminiProxyLoadedTargetUpdate(t *testing.T) {
+	rec := &hitRecorder{}
+	up := newUpstream(t, "a", rec, 200)
+	path := filepath.Join(t.TempDir(), "config.toml")
+	content := "allowed_keys = [\"client-key\"]\n[platforms.a]\nbase_url = \"" + up.URL + "?key=up-key\"\napi_key = \"up-key\"\nrpm = 1\n[models]\nfast = \"a\"\n"
+	if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.LoadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := NewProxyHandler(matcher.NewMatcher(cfg), nil, nil)
+	h.Update(matcher.NewMatcher(cfg))
+	limit := &fakeLimiter{}
+	h.limiters = limit
+	gem := gemPost(h, "/v1/models/fast:generateContent", "client-key")
+	if gem.Code != 500 || limit.acquires != 0 || rec.count("a") != 0 {
+		t.Fatal(gem.Code, limit.acquires, rec.snapshot())
+	}
+	old := rrPost(t, h, "/v1/chat/completions", "fast", "client-key")
+	if old.Code != 200 || limit.acquires != 1 || rec.count("a") != 1 {
+		t.Fatal(old.Code, limit.acquires, rec.snapshot())
 	}
 }
