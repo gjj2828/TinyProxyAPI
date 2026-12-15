@@ -37,7 +37,7 @@
 | 3 | 新建 `handler/gemini_path.go`、`handler/gemini_path_test.go`，负责路径与出站目标 |
 | 4 | 修改 `handler/proxy.go` 的 POST 流程、`handler/failurelog.go` 的协议注释，新建 `handler/gemini_proxy_test.go`，同步 `config.toml.example`、`README.md`、`README_EN.md` |
 
-### 任务 1 · 识别并移除客户端凭证
+### Task 1: 识别并移除客户端凭证
 
 **接口**　复用 `isAllowedKey(keys []string, key string) bool`。在 `handler/gemini_auth.go` 提供下列包内接口。成功时返回去除凭证的原始查询串和 true，失败时写一次响应。
 
@@ -72,7 +72,7 @@ git diff --cached --check
 git commit -m "feat(handler): validate Gemini credentials and preserve query encoding" -- handler/gemini_auth.go handler/gemini_auth_test.go
 ```
 
-### 任务 2 · 两种格式共用全量模型集合
+### Task 2: 两种格式共用全量模型集合
 
 **接口**　沿用任务 1 的三个接口和 `(*matcher.Matcher).GetModels() map[string][]string`。新增 `func handleGeminiModels(w http.ResponseWriter, r *http.Request, m *matcher.Matcher)`，在 `handler/proxy.go` 声明 `const protocolGemini = "gemini"`，任务 4 复用。
 
@@ -110,7 +110,7 @@ git diff --cached --check
 git commit -m "feat(handler): serve the full model catalog in Gemini format" -- handler/proxy.go handler/gemini_models.go handler/gemini_models_test.go
 ```
 
-### 任务 3 · 解析模型操作并校验出站地址
+### Task 3: 解析模型操作并校验出站地址
 
 **接口**　在 `handler/gemini_path.go` 使用现有 `config.Platform`，提供下列类型和函数。第一处 bool 表示路径命中，第二处表示平台与目标模型合法。目标 URL 只含平台前缀，返回的路径单独交给代理拼接。
 
@@ -146,7 +146,7 @@ git diff --cached --check
 git commit -m "feat(handler): validate Gemini operation paths and platform targets" -- handler/gemini_path.go handler/gemini_path_test.go
 ```
 
-### 任务 4 · 接入代理、验证流式请求并交付示例
+### Task 4: 接入代理、验证流式请求并交付示例
 
 **接口**　使用任务 1、3 的接口及任务 2 的 `protocolGemini`。修改现有 `func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)`，保留 `func (h *ProxyHandler) Update(m *matcher.Matcher)`。不改变对外 Go 接口。
 
