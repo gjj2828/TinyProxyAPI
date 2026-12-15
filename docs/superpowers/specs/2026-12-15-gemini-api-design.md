@@ -4,7 +4,7 @@
 
 ## 目标和范围
 
-让使用 Gemini 原生协议的客户端通过 TinyProxyAPI 访问 Google 或兼容中转站。用户已选定原生协议和通用模型操作透传，覆盖 `v1`、`v1beta`，模型列表单独处理。下文的鉴权、列表和错误细节为本次设计建议。
+让使用 Gemini 原生协议的客户端通过 TinyProxyAPI 访问 Google 或兼容中转站。用户已选定原生协议和通用模型操作透传，覆盖 `v1`、`v1beta`，模型列表与 OpenAI 共用全量模型集合。下文的鉴权、分页和错误细节为本次设计建议。
 
 ## 方案取舍
 
@@ -48,7 +48,8 @@ Gemini 接受 `x-goog-api-key` 或查询参数 `key`，使用顶层 `allowed_key
 ## 模型列表
 
 - `GET /v1beta/models` 按 Gemini 处理。`GET /v1/models` 同时服务两个协议，带 `x-goog-api-key` 或 `key` 时走 Gemini 鉴权与响应，其余沿用现有 OpenAI 列表逻辑。Gemini 凭证无效时不回退到其他凭证。
-- 本地按名称排序、去重，列出 `[models.gemini]` 和 `[models]` 中符合路径规则的客户端模型名。通用映射可能包含其他协议的模型，列表只反映配置，无法保证对应上游支持 Gemini。排除只在其他协议下配置的模型，不枚举默认平台，不暴露别名目标。旧版 OpenAI 列表仍按现有规则合并所有协议。
+- 采用用户选定的全量列表。Gemini 与 OpenAI 均使用 `Matcher.GetModels()`，合并 `[models]` 和所有 `[models.<协议>]` 的客户端模型名，同名只列一次。只有 `[models]` 时也返回全部配置的模型。无需配置 `[models.gemini]`，不枚举默认平台的上游模型，不额外列出别名目标。
+- Gemini 按客户端模型名排序后分页，不按名称、路径规则或协议过滤。列表仅表示模型已配置。例如，仅在 `[models.anthropic]` 中声明的模型也会列出，但 Gemini 请求不会使用该映射。实际调用仍须满足 Gemini 路径规则、路由规则和上游能力要求。
 - 返回 `{"models":[{"name":"models/fast","displayName":"fast"}]}`，空列表为 `{"models":[]}`。不请求上游，不占 RPM 或推进轮询，不虚构能力和上下文长度。依赖 `supportedGenerationMethods` 筛选的客户端可能需要手动指定模型。
 - 按 [Google 列表接口](https://aistudio.google.com/api-reference/models/list-models) 支持 `pageSize`（默认 50，上限 1000）和 `pageToken`，还有下一页时返回 `nextPageToken`。令牌表示下一页起始位置，无效或越界返回 400。每页使用当时的配置快照，不跨热重载冻结列表。
 
@@ -56,6 +57,7 @@ Gemini 接受 `x-goog-api-key` 或查询参数 `key`，使用顶层 `allowed_key
 
 1. 用 Go 测试上游验证两个版本、任意合法操作、生成、计数、嵌入和 SSE 首块及时到达。验证别名、平台路径前缀、正文逐字节透传、查询凭证剥离、上游错误和客户端取消。
 2. 覆盖路径边界、两种鉴权、重复凭证、带 `key` 的平台地址仅在 Gemini 请求时拒绝且不消耗配额、路由优先级、跨操作轮询、RPM、热重载、列表分页和两种列表格式共存。验证失败不泄露凭证，旧协议测试全部通过。
-3. 同步中英文 README、配置示例和内置模板。运行 `go test ./...` 并在独立 worktree 使用 `build.cmd` 构建。若启动验收实例，遵循项目约定使用空闲的 3179 或更高端口，隔离状态与日志，保留日常实例和主配置。
+3. 分别测试只有 `[models]`、混合多个协议子表和空配置的情况。固定配置下，合并 Gemini 全部分页并去掉每项 `name` 的首个 `models/` 前缀，结果应与 OpenAI 的 `data[].id` 集合一致，且无重复。覆盖跨表重名、仅其他协议声明的模型、含斜杠的名称和平台别名。
+4. 同步中英文 README、配置示例和内置模板。运行 `go test ./...` 并在独立 worktree 使用 `build.cmd` 构建。若启动验收实例，遵循项目约定使用空闲的 3179 或更高端口，隔离状态与日志，保留日常实例和主配置。
 
 协议参考：[Gemini 鉴权](https://ai.google.dev/api)、[生成和流式生成](https://ai.google.dev/api/generate-content)、[模型资源](https://ai.google.dev/api/models)。
