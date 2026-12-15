@@ -125,6 +125,10 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// 按端点确定协议，仅处理已支持协议的 POST 请求
 	protocol, supported := endpointProtocol[r.URL.Path]
+	ep, gemini := parseGeminiEndpoint(r.URL)
+	if gemini {
+		protocol, supported = protocolGemini, true
+	}
 	if r.Method != http.MethodPost || !supported {
 		http.NotFound(sw, r)
 		return
@@ -132,46 +136,59 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// 已支持端点：记下协议，供请求结束时的失败日志使用。
 	outcome.protocol = protocol
 
-	// 读取 body 一次，后面需要复用
-	bodyBytes, err := io.ReadAll(r.Body)
-	if err != nil {
-		sw.WriteHeader(http.StatusBadRequest)
-		json.NewEncoder(sw).Encode(map[string]interface{}{
-			"error": map[string]string{
-				"message": "failed to read request body",
-				"type":    "invalid_request_error",
-			},
-		})
-		return
-	}
-
-	// 解析 body 获取 model
+	var bodyBytes []byte
+	var err error
 	var reqBody struct {
 		Model string `json:"model"`
 	}
-	if err := json.Unmarshal(bodyBytes, &reqBody); err != nil {
-		sw.WriteHeader(http.StatusBadRequest)
-		json.NewEncoder(sw).Encode(map[string]interface{}{
-			"error": map[string]string{
-				"message": "invalid request body",
-				"type":    "invalid_request_error",
-			},
-		})
-		return
-	}
-	// 记下模型名（解析成功；空 model 保持 - 占位）。
-	if reqBody.Model != "" {
-		outcome.model = reqBody.Model
-	}
+	if gemini {
+		reqBody.Model = ep.model
+	} else {
+		// 读取 body 一次，后面需要复用
+		bodyBytes, err = io.ReadAll(r.Body)
+		if err != nil {
+			sw.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(sw).Encode(map[string]interface{}{
+				"error": map[string]string{
+					"message": "failed to read request body",
+					"type":    "invalid_request_error",
+				},
+			})
+			return
+		}
 
-	// 恢复 body 给后续 ReverseProxy 使用
-	r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+		// 解析 body 获取 model
+		if err := json.Unmarshal(bodyBytes, &reqBody); err != nil {
+			sw.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(sw).Encode(map[string]interface{}{
+				"error": map[string]string{
+					"message": "invalid request body",
+					"type":    "invalid_request_error",
+				},
+			})
+			return
+		}
+		// 记下模型名（解析成功；空 model 保持 - 占位）。
+		if reqBody.Model != "" {
+			outcome.model = reqBody.Model
+		}
+
+		// 恢复 body 给后续 ReverseProxy 使用
+		r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+	}
+	if gemini {
+		outcome.model = ep.model
+	}
 
 	// 解析候选列表 —— 每次请求取最新 matcher，按 (协议, 模型) 得到候选列表、
 	// 来源与配置修订号。这一步只解析，不校验候选平台是否存在。
 	m := h.currentMatcher()
 	route, err := m.Match(protocol, reqBody.Model)
 	if err != nil {
+		if gemini {
+			writeGeminiError(sw, 404, "model not configured")
+			return
+		}
 		// 模型既无映射也无默认平台：本地 404（Match 现在只返回这一种错误，
 		// 不需要再按错误类型分支）。
 		// 此 404 发生在鉴权之前：目标都解析不出的请求无需先过白名单。
@@ -188,14 +205,24 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// API Key 验证（兼容 OpenAI 的 Authorization: Bearer 与 Anthropic 的 x-api-key）。
 	// 鉴权必须先于轮询选择：未通过白名单的请求不得推进轮询位置，
 	// 也不得申请限流槽位——否则一批 401 就能把轮询状态推走。
-	authKey := clientAPIKey(r)
-	if authKey == "" {
-		writeAuthError(sw, "missing api key")
-		return
-	}
-	if !isAllowedKey(m.GetAllowedKeys(), authKey) {
-		writeAuthError(sw, "invalid api key")
-		return
+	var cleanQuery string
+	if gemini {
+		var authorized bool
+		cleanQuery, authorized = authorizeGemini(sw, r, m.GetAllowedKeys())
+		if !authorized {
+			return
+		}
+	} else {
+		authKey := clientAPIKey(r)
+		if authKey == "" {
+			writeAuthError(sw, "missing api key")
+			return
+		}
+		if !isAllowedKey(m.GetAllowedKeys(), authKey) {
+			writeAuthError(sw, "invalid api key")
+			return
+		}
+
 	}
 
 	// 轮询选择本次请求的平台：注册表按候选列表顺序严格轮询并记住位置。
@@ -209,6 +236,10 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		Model:    reqBody.Model,
 	}, route.Revision, route.PlatformIDs)
 	if !ok {
+		if gemini {
+			writeGeminiError(sw, 404, "model not configured")
+			return
+		}
 		// 空候选列表不可达（配置解析保证列表非空，无映射时必有默认平台兜底），
 		// 404 纯属防御。
 		sw.WriteHeader(http.StatusNotFound)
@@ -227,6 +258,10 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// 不访问上游、不申请 RPM 槽位，错误体包含实际的 platform ID。
 	platform, ok := m.Platform(platformID)
 	if !ok {
+		if gemini {
+			writeGeminiError(sw, 404, "platform not found")
+			return
+		}
 		sw.WriteHeader(http.StatusNotFound)
 		json.NewEncoder(sw).Encode(map[string]interface{}{
 			"error": map[string]string{
@@ -241,7 +276,7 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// 同一个客户端模型名打到不同上游时，各上游的真实模型名可能不同，
 	// 由平台的别名表在转发前改写。未命中或新旧同名则原样转发——
 	// 未配置别名的平台行为与改写功能上线前完全一致。
-	if upstreamModel, ok := platform.ModelAliases[reqBody.Model]; ok && upstreamModel != reqBody.Model {
+	if upstreamModel, ok := platform.ModelAliases[reqBody.Model]; !gemini && ok && upstreamModel != reqBody.Model {
 		newBody := modelalias.SetModel(bodyBytes, upstreamModel)
 		r.Body = io.NopCloser(bytes.NewReader(newBody))
 		// 长度同步有两处是必须的：
@@ -253,6 +288,17 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		r.ContentLength = int64(len(newBody))
 		r.Header.Set("Content-Length", strconv.Itoa(len(newBody)))
 		r.TransferEncoding = nil
+	}
+
+	var target *url.URL
+	var targetPath string
+	if gemini {
+		var valid bool
+		target, targetPath, valid = geminiTarget(platform, ep)
+		if !valid {
+			writeGeminiError(sw, 500, "invalid platform configuration")
+			return
+		}
 	}
 
 	// 平台级 RPM 限流：额度耗尽时在代理内部排队，直到窗口腾出空位。
@@ -273,6 +319,10 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			// 客户端断开以外的错误不应被静默吞掉，否则请求会「消失」，
 			// 客户端拿到空的 200 而排障毫无线索：回 503 + OpenAI 风格错误体，
 			// 失败日志（defer）带 status=503 与底层错误。
+			if gemini {
+				writeGeminiError(sw, 503, "platform rate limiter error")
+				return
+			}
 			outcome.err = err
 			log.Printf("platform %s rate limiter error: %v", platform.ID, err)
 			sw.WriteHeader(http.StatusServiceUnavailable)
@@ -292,7 +342,9 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// 构建目标 URL —— NewSingleHostReverseProxy 会把 r.URL.Path 追加到 target.Path 后面，
 	// 所以这里只设置 Scheme/Host，不要手动设置 Path，否则会变成 /v1/responses/v1/responses。
-	target, _ := url.Parse(platform.BaseURL)
+	if !gemini {
+		target, _ = url.Parse(platform.BaseURL)
+	}
 
 	// 创建 ReverseProxy
 	proxy := httputil.NewSingleHostReverseProxy(target)
@@ -301,11 +353,19 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// 客户端的凭证不会被转发：先清除，再写入平台自己的 key。
 	originalDirector := proxy.Director
 	proxy.Director = func(req *http.Request) {
+		if gemini {
+			req.URL.Path = targetPath
+			req.URL.RawPath = ""
+			req.URL.RawQuery = cleanQuery
+		}
 		originalDirector(req)
 		req.Host = target.Host
 		req.Header.Del("Authorization")
 		req.Header.Del("x-api-key")
-		if protocol == protocolAnthropic {
+		if gemini {
+			req.Header.Del("x-goog-api-key")
+			req.Header.Set("x-goog-api-key", platform.APIKey)
+		} else if protocol == protocolAnthropic {
 			req.Header.Set("x-api-key", platform.APIKey)
 			if req.Header.Get("anthropic-version") == "" {
 				req.Header.Set("anthropic-version", defaultAnthropicVersion)
@@ -319,6 +379,10 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// （失败日志统一由请求结束时的 logRequestFailure 输出；连接失败此时
 	// 尚未写任何响应头，502 是最终状态码）。
 	proxy.ErrorHandler = func(rw http.ResponseWriter, _ *http.Request, err error) {
+		if gemini {
+			writeGeminiError(rw, 502, "upstream connection failed")
+			return
+		}
 		outcome.err = err
 		rw.WriteHeader(http.StatusBadGateway)
 	}

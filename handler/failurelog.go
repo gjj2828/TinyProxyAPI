@@ -11,7 +11,7 @@ import (
 // 只含响应层面的信息：不记录请求/响应正文（正文由外部挂载的
 // requestlog 包负责，本文件不碰它）。
 type requestOutcome struct {
-	protocol   string // 端点协议（responses/openai/anthropic），非协议端点为 "-"
+	protocol   string // 端点协议（responses/openai/anthropic/gemini），非协议端点为 "-"
 	endpoint   string // 客户端请求的原始路径（如 /v1/responses、/v1/alpha/search），未知时 "-"
 	model      string // 客户端请求的模型，未解析出来时 "-"
 	platformID string // 轮询选中的平台 ID，未选中时 "-"

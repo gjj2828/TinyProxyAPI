@@ -7,6 +7,17 @@
 
 [中文](./README.md) | Ultra-lightweight API routing proxy that forwards requests to the corresponding platform based on the model name in the request.
 
+## Gemini native API
+
+`POST /v1/models/{model}:{action}` and `v1beta` forward any valid action for the upstream to decide. Routing checks `[models.gemini]`, `[models]`, then the default platform. Platform aliases rewrite only the URL model segment; the body, including nested model names, is unchanged. Authenticate using either `x-goog-api-key` or the `key` query parameter, never both.
+
+`GET /v1beta/models` and `GET /v1/models` with Gemini credentials list all configured models, paginated with `pageSize` and `pageToken`; inclusion does not guarantee Gemini or upstream support. Manually enabled raw request logs contain client credentials and bodies.
+
+```sh
+curl -X POST "http://localhost:3178/v1beta/models/fast:generateContent" -H "x-goog-api-key: local-key" -H "Content-Type: application/json" -d '{"contents":[]}'
+curl -N -X POST "http://localhost:3178/v1beta/models/fast:streamGenerateContent?alt=sse" -H "x-goog-api-key: local-key" -H "Content-Type: application/json" -d '{"contents":[]}'
+```
+
 ## Background
 
 Different API proxy providers offer different model routing options at different rates: some offer `luna` forwarding but at higher multipliers, while others only have `terra`/`sol`/`astra` at lower rates. Requests routed through CPA proxies are often blocked or flagged by these services. TinyProxyAPI solves this by acting as a **pass-through** proxy — besides the Host and Authorization headers that must be replaced for routing, all other headers and the entire request body are forwarded unchanged, making forwarded requests appear nearly identical to direct ones and avoiding anti-fraud detection on the proxy services. You can aggregate multiple proxy providers and route different models to the most cost-effective provider by editing `config.toml`, with no changes needed on the Codex client side. (The one exception: when a platform declares [model aliases](#upstream-model-name-rewriting-model-aliases), the top-level `model` field of the request body is rewritten to the upstream real name; the rest of the body is still forwarded byte for byte.)
@@ -14,7 +25,7 @@ Different API proxy providers offer different model routing options at different
 ## Features
 
 - **Pass-Through** - Uses `httputil.ReverseProxy`, forwarding Body unchanged while only modifying routing-required headers (Host and Authorization), with no content inspection; the only exception is the optional model name rewrite (see "Upstream Model Name Rewriting")
-- **Multi-Protocol** - Supports `responses` (`/v1/responses`, `/v1/responses/input_tokens`, `/v1/alpha/search`), `openai` (`/v1/chat/completions`), and `anthropic` (`/v1/messages`, `/v1/messages/count_tokens`) endpoints, forwarding each request unchanged to the same upstream endpoint
+- **Multi-Protocol** - Supports `responses` (`/v1/responses`, `/v1/responses/input_tokens`, `/v1/alpha/search`), `openai` (`/v1/chat/completions`), `anthropic` (`/v1/messages`, `/v1/messages/count_tokens`), and native `gemini` model operations, forwarding each request unchanged to the same upstream endpoint
 - **Flexible Routing** - Full model name matching via TOML configuration; per-protocol override lets the same model route to different platforms per protocol
 - **Platform Abstraction** - Multiple models on the same platform share base_url and api_key
 - **Model Aliases** - Optionally declare a "client model name -> upstream real model name" table per platform; the top-level `model` field of the request body is rewritten before forwarding while the client-visible name stays unchanged
@@ -25,7 +36,7 @@ Different API proxy providers offer different model routing options at different
 - **Log Window** - View program runtime logs, with optional auto-show on startup
 - **Request Debug Log** - Optionally enabled from the tray menu; appends every incoming client request (headers + raw body) to a separate file, off by default and never remembered across restarts
 
-> **Six endpoints are supported**: `/v1/responses`, `/v1/responses/input_tokens` (OpenAI Responses API, used by Codex), `/v1/alpha/search` (Codex standalone web search), `/v1/chat/completions` (OpenAI Chat Completions API), and `/v1/messages`, `/v1/messages/count_tokens` (Anthropic Messages API). Requests are forwarded unchanged to the same upstream endpoint, with only Host and auth headers replaced (Anthropic uses `x-api-key` automatically); when a platform declares a model alias table, the top-level `model` of the request body is rewritten to the upstream real name.
+> **Supported endpoints**: `/v1/responses`, `/v1/responses/input_tokens` (OpenAI Responses API, used by Codex), `/v1/alpha/search` (Codex standalone web search), `/v1/chat/completions` (OpenAI Chat Completions API), and `/v1/messages`, `/v1/messages/count_tokens` (Anthropic Messages API). Requests are forwarded unchanged to the same upstream endpoint, with only Host and auth headers replaced (Anthropic uses `x-api-key` automatically); when a platform declares a model alias table, the top-level `model` of the request body is rewritten to the upstream real name.
 
 ## Quick Start
 
@@ -54,7 +65,7 @@ platform = "openai"
 "claude-sonnet-4-20250514" = "anthropic"
 
 # Optional: per-protocol override, takes precedence over [models]
-# Protocol name is determined by the client endpoint: responses / openai / anthropic
+# Protocol name is determined by the client endpoint: responses / openai / anthropic / gemini
 # [models.responses]
 # "gpt-4o" = "anthropic"
 ```
@@ -119,7 +130,7 @@ api_key = "your-intern-ai-key"
 - **Config validation**: an empty alias key or value makes config loading fail
   with an error instead of being silently ignored.
 - **Only the top-level `model` field is rewritten**; every other byte of the body
-  is preserved. It applies to all six endpoints (`/v1/responses`,
+  is preserved. It applies to the original endpoints (`/v1/responses`,
   `/v1/responses/input_tokens`, `/v1/alpha/search`, `/v1/chat/completions`,
   `/v1/messages`, `/v1/messages/count_tokens`).
 - **The rewrite target follows the parsing rules**: the proxy resolves the client

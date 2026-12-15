@@ -7,6 +7,17 @@
 
 [English](./README_EN.md) | 极轻量的 API 路由代理服务，根据请求中的模型名将请求透传到对应的平台。
 
+## Gemini 原生 API
+
+支持 `POST /v1/models/{model}:{action}` 和 `v1beta`，任意合法操作交由上游判断。按 `[models.gemini]`、`[models]`、默认平台顺序路由；平台别名只改 URL 模型段，正文（包括嵌套模型名）原样发送。`x-goog-api-key` 与查询参数 `key` 两种鉴权方式互斥。
+
+`GET /v1beta/models` 和带 Gemini 凭证的 `GET /v1/models` 返回全部配置模型，支持 `pageSize` 和 `pageToken` 分页；列表不保证模型可用于 Gemini 或受上游支持。手动启用的原始请求日志包含客户端密钥和正文。
+
+```sh
+curl -X POST "http://localhost:3178/v1beta/models/fast:generateContent" -H "x-goog-api-key: local-key" -H "Content-Type: application/json" -d '{"contents":[]}'
+curl -N -X POST "http://localhost:3178/v1beta/models/fast:streamGenerateContent?alt=sse" -H "x-goog-api-key: local-key" -H "Content-Type: application/json" -d '{"contents":[]}'
+```
+
 ## 背景
 
 市面上的 API 中转站定价不一：有些提供 `luna` 转发但倍率较高，有些只有 `terra`/`sol`/`astra` 等转发且倍率较低。通过 CPA 代理的请求经常会被中转站识别拦截导致失败。
@@ -16,7 +27,7 @@ TinyProxyAPI 的核心优势在于**透传**——除了必须替换的 Header �
 ## 特性
 
 - **透传** - 使用 `httputil.ReverseProxy`，Body 原封不动转发，仅替换路由必需的 Header（Host 和 Authorization），不做内容检查；唯一的例外是可选的模型名改写（见「上游模型名改写」）
-- **多协议** - 支持 `responses`（`/v1/responses`、`/v1/responses/input_tokens`、`/v1/alpha/search`）、`openai`（`/v1/chat/completions`）、`anthropic`（`/v1/messages`、`/v1/messages/count_tokens`）三种协议端点，请求按原格式透传到上游同名端点
+- **多协议** - 支持 `responses`（`/v1/responses`、`/v1/responses/input_tokens`、`/v1/alpha/search`）、`openai`（`/v1/chat/completions`）、`anthropic`（`/v1/messages`、`/v1/messages/count_tokens`）及 `gemini` 原生模型操作端点，请求按原格式透传到上游同名端点
 - **灵活路由** - 模型名全量匹配，通过 TOML 配置；可按协议覆盖，让同一模型在不同协议下走不同平台
 - **平台抽象** - 同一平台的多个模型共享 base_url 和 api_key
 - **模型别名** - 可为平台声明「客户端模型名 → 上游真实模型名」，转发前自动改写请求体的顶层 `model` 字段，客户端可见名不变
@@ -27,7 +38,7 @@ TinyProxyAPI 的核心优势在于**透传**——除了必须替换的 Header �
 - **日志窗口** - 可查看程序运行日志，支持启动时自动显示
 - **请求调试记录** - 托盘菜单可开启，把收到的客户端请求（请求头 + 原始请求体）追加写入独立文件，默认关闭且不记住状态
 
-> **已支持六种端点**：`/v1/responses`、`/v1/responses/input_tokens`（OpenAI Responses API，Codex 使用）、`/v1/alpha/search`（Codex standalone 联网搜索）、`/v1/chat/completions`（OpenAI Chat Completions API）、`/v1/messages`、`/v1/messages/count_tokens`（Anthropic Messages API）。请求按原格式透传到上游同名端点，代理仅替换 Host 与鉴权头（Anthropic 自动使用 `x-api-key`）；若平台配置了模型别名表，请求体顶层 `model` 会被改写成上游真名。
+> **支持的端点**：`/v1/responses`、`/v1/responses/input_tokens`（OpenAI Responses API，Codex 使用）、`/v1/alpha/search`（Codex standalone 联网搜索）、`/v1/chat/completions`（OpenAI Chat Completions API）、`/v1/messages`、`/v1/messages/count_tokens`（Anthropic Messages API）。请求按原格式透传到上游同名端点，代理仅替换 Host 与鉴权头（Anthropic 自动使用 `x-api-key`）；若平台配置了模型别名表，请求体顶层 `model` 会被改写成上游真名。
 
 ## 快速开始
 
@@ -56,7 +67,7 @@ platform = "openai"
 "claude-sonnet-4-20250514" = "anthropic"
 
 # 可选：按协议覆盖，优先级高于上面的 [models]
-# 协议名由客户端端点决定：responses / openai / anthropic
+# 协议名由客户端端点决定：responses / openai / anthropic / gemini
 # [models.responses]
 # "gpt-4o" = "anthropic"
 ```
@@ -113,7 +124,7 @@ api_key = "your-intern-ai-key"
 - **未命中不改写**：别名表里没有该模型名、或新旧同名时，请求体原样转发，不报错。
   没配 `model_aliases` 的平台行为与该功能上线前完全一致。
 - **配置校验**：别名表里出现空键或空值时，配置加载直接失败并报错，不会静默忽略。
-- **只改顶层 `model` 字段**，其余字段逐字节原样保留；六个端点
+- **只改顶层 `model` 字段**，其余字段逐字节原样保留；原有端点
   （`/v1/responses`、`/v1/responses/input_tokens`、`/v1/alpha/search`、
   `/v1/chat/completions`、`/v1/messages`、`/v1/messages/count_tokens`）统一适用。
 - **改写目标与解析规则一致**：代理解析客户端模型名用的是 JSON 的标准规则，

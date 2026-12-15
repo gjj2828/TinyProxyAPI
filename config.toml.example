@@ -21,10 +21,12 @@ platform = "openai"
 # "my-platform" = { base_url = "https://api.openai.com", api_key = "sk-your-openai-key", rpm = 60 }
 "openai"    = { base_url = "https://api.openai.com",    api_key = "sk-your-openai-key" }
 "anthropic" = { base_url = "https://api.anthropic.com", api_key = "sk-ant-your-anthropic-key" }
+# "google" = { base_url = "https://generativelanguage.googleapis.com", api_key = "your-google-key", model_aliases = { fast = "gemini-2.5-flash" } }
 "relay"     = { base_url = "https://your-relay.example.com", api_key = "sk-your-relay-key" }
 
 # 可选：model_aliases = 该平台的「客户端模型名 → 上游真实模型名」别名表。
 # 客户端请求路由到本平台后，转发前会把请求体顶层的 model 字段改写成这里的值。
+# Gemini 仅改写 URL 的模型段，正文保持原样。
 # 客户端看到的名字保持不变。
 # 键 = 客户端可见的模型名，值 = 上游真实模型名。
 # 未命中、或新旧同名时原样转发；别名表只影响本平台。
@@ -42,10 +44,12 @@ platform = "openai"
 # 支持的协议由客户端请求的端点决定，并按原格式透传到上游同名端点：
 #   responses  -> POST /v1/responses         (OpenAI Responses API，Codex 使用)
 #   openai     -> POST /v1/chat/completions  (OpenAI Chat Completions API)
+#   gemini     -> POST /v1beta/models/{model}:{action}（也支持 v1）
 #   anthropic  -> POST /v1/messages          (Anthropic Messages API)
 [models]
 # 字符串表示单平台；数组表示按顺序轮询多个平台（失败也不改投）。
 # "agnes-3.0-flash" = ["agnes", "agnes-01", "agnes-02"]
+# "fast" = "google"
 "gpt-4o" = "openai"
 "gpt-4o-mini" = "openai"
 "claude-sonnet-4-20250514" = "anthropic"
@@ -55,6 +59,9 @@ platform = "openai"
 # 但 [default].platform 仍只能是单个平台 ID（不支持数组）。
 # 适用场景：同一个模型名在不同协议下走不同的平台。
 # 例如让 gpt-4o 的 Responses 请求走 relay，其余协议仍走 openai：
+#
+# [models.gemini]
+# "fast" = "google"
 #
 # [models.responses]
 # "gpt-4o" = "relay"
