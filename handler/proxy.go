@@ -30,6 +30,13 @@ const (
 	protocolGemini    = "gemini"
 )
 
+// Gemini 响应须保持压缩内容原样；独立 transport 避免改变其他协议。
+var geminiTransport = func() *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.DisableCompression = true
+	return t
+}()
+
 // 客户端未携带 anthropic-version 时补的默认版本。
 const defaultAnthropicVersion = "2023-06-01"
 
@@ -353,25 +360,35 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// 客户端的凭证不会被转发：先清除，再写入平台自己的 key。
 	originalDirector := proxy.Director
 	proxy.Director = func(req *http.Request) {
-		if gemini {
-			req.URL.Path = targetPath
-			req.URL.RawPath = ""
-			req.URL.RawQuery = cleanQuery
-		}
 		originalDirector(req)
 		req.Host = target.Host
 		req.Header.Del("Authorization")
 		req.Header.Del("x-api-key")
-		if gemini {
-			req.Header.Del("x-goog-api-key")
-			req.Header.Set("x-goog-api-key", platform.APIKey)
-		} else if protocol == protocolAnthropic {
+		if protocol == protocolAnthropic {
 			req.Header.Set("x-api-key", platform.APIKey)
 			if req.Header.Get("anthropic-version") == "" {
 				req.Header.Set("anthropic-version", defaultAnthropicVersion)
 			}
 		} else {
 			req.Header.Set("Authorization", "Bearer "+platform.APIKey)
+		}
+	}
+
+	if gemini {
+		// Rewrite 在标准逐跳头清理后执行，客户端不能通过 Connection 删除上游凭证。
+		proxy.Director = nil
+		proxy.Transport = geminiTransport
+		proxy.Rewrite = func(pr *httputil.ProxyRequest) {
+			req := pr.Out
+			req.URL.Path = targetPath
+			req.URL.RawPath = ""
+			req.URL.RawQuery = cleanQuery
+			originalDirector(req)
+			req.Host = target.Host
+			req.Header.Del("Authorization")
+			req.Header.Del("x-api-key")
+			req.Header.Del("x-goog-api-key")
+			req.Header.Set("x-goog-api-key", platform.APIKey)
 		}
 	}
 
