@@ -1,3 +1,5 @@
+//go:build windows
+
 // tray/logwindow.go
 package tray
 
@@ -35,7 +37,7 @@ type LogWindow struct {
 	// visibleFn 覆盖"窗口是否可见"的判定，仅用于单测；nil 时走真实判定。
 	visibleFn func() bool
 	// onHidden 在窗口"自我隐藏"时回调。关闭按钮的隐藏发生在本包内部的
-	// Closing 处理里，main.go 无从察觉；不回调的话托盘菜单的"显示日志"
+	// Closing 处理里，main_windows.go 无从察觉；不回调的话托盘菜单的"显示日志"
 	// 勾选框会停留在已勾选状态。
 	onHidden func()
 	// exec 是「把一段逻辑放到 UI 线程执行」的执行缝，仅用于单测。
@@ -157,7 +159,7 @@ func ShowLogWindow() (*LogWindow, error) {
 //     onUIThread（生产环境即 walk 的 Synchronize，异步入队），由 UI 线程
 //     串行执行。调用方（通常是日志 goroutine）立即返回。
 //   - 之所以**不能**改成"加一把贯穿 SendMessage 的互斥锁"：UI 线程在托盘
-//     回调里会调 log.Printf（见 main.go），加了锁就形成"UI 线程等锁 /
+//     回调里会调 log.Printf（见 main_windows.go），加了锁就形成"UI 线程等锁 /
 //     日志 goroutine 等 UI 线程"的新互锁。
 //   - 副作用是好的：日志 goroutine 不再为写一条日志而阻塞等待 UI 线程，
 //     规格书风险表里那条既有的「outMu ↔ UI 线程」互锁窗口因此**被缩小**。
@@ -400,7 +402,7 @@ func (lw *LogWindow) Hide() {
 }
 
 // hideSelf 供窗口内部的自我隐藏路径（关闭按钮）使用：
-// 隐藏并回调通知，让 main.go 能同步托盘菜单勾选框。
+// 隐藏并回调通知，让 main_windows.go 能同步托盘菜单勾选框。
 func (lw *LogWindow) hideSelf() {
 	lw.MainWindow.Hide()
 	if lw.onHidden != nil {

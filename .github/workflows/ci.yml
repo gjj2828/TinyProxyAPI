@@ -8,8 +8,11 @@ on:
 
 jobs:
   test:
-    name: Build & Test (Windows)
-    runs-on: windows-latest
+    strategy:
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    name: Build & Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
 
     steps:
       - name: Checkout code
@@ -27,5 +30,12 @@ jobs:
       - name: Run unit tests
         run: go test -v ./...
 
-      - name: Build executable
+      - name: Build Linux executables
+        if: runner.os == 'Linux'
+        run: |
+          CGO_ENABLED=0 go build -trimpath -o TinyProxyAPI .
+          CGO_ENABLED=0 GOARCH=arm64 go build -trimpath -o TinyProxyAPI-arm64 .
+
+      - name: Build Windows executable
+        if: runner.os == 'Windows'
         run: go build -ldflags="-H windowsgui" -o TinyProxyAPI.exe .

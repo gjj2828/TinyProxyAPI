@@ -25,7 +25,16 @@ func EnsureConfigFile(path string, fallbackTemplate []byte) (bool, error) {
 		content = exampleData
 	}
 
-	if err := os.WriteFile(path, content, 0644); err != nil {
+	// 配置包含密钥，仅限当前用户读写。并发初始化时不能覆盖已有配置。
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return false, err
+	}
+	if _, err := f.Write(content); err != nil {
+		_ = f.Close()
+		return false, err
+	}
+	if err := f.Close(); err != nil {
 		return false, err
 	}
 

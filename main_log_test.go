@@ -192,7 +192,7 @@ func TestLogSinkRotateFailureKeepsFileLogAlive(t *testing.T) {
 // TestLogSinkRealRotateFailureKeepsFileOpen 用**真实的** logfile.Writer 验证
 // 轮转失败不会让文件日志被关闭，且数据确实落盘。
 //
-// 制造轮转失败的方式：占住备份文件 path.1（Windows 上被打开的文件不允许改名）。
+// 用非空目录占住最老的备份槽，Windows 和 Linux 都无法删除它。
 func TestLogSinkRealRotateFailureKeepsFileOpen(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "tinyproxyapi.log")
@@ -204,13 +204,11 @@ func TestLogSinkRealRotateFailureKeepsFileOpen(t *testing.T) {
 	sink := &logSink{win: win, file: w, path: path}
 	defer sink.Close()
 
-	lock, err := os.OpenFile(path+".1", os.O_CREATE|os.O_RDWR, 0644)
-	if err != nil {
+	if err := os.MkdirAll(filepath.Join(path+".2", "busy"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	defer lock.Close()
 
-	// 超过 50 字节 → 触发轮转 → 改名失败 → 轮转失败。
+	// 超过 50 字节 → 触发轮转 → 删除失败 → 轮转失败。
 	payload := strings.Repeat("z", 60)
 	if _, err := sink.Write([]byte(payload)); err != nil {
 		t.Fatal(err)

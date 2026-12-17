@@ -142,7 +142,7 @@ func New(path string, maxBytes int64, keep int) (*Writer, error) {
 	}
 
 	if dir := filepath.Dir(path); dir != "" {
-		if err := os.MkdirAll(dir, 0755); err != nil {
+		if err := os.MkdirAll(dir, 0700); err != nil {
 			return nil, fmt.Errorf("logfile: 创建日志目录 %s 失败: %w", dir, err)
 		}
 	}
@@ -173,7 +173,7 @@ func New(path string, maxBytes int64, keep int) (*Writer, error) {
 
 // openLog 以「追加」方式打开日志文件。
 func openLog(path string) (*os.File, error) {
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
 	if err != nil {
 		return nil, fmt.Errorf("logfile: 打开日志文件 %s 失败: %w", path, err)
 	}

@@ -1,3 +1,5 @@
+//go:build windows
+
 // tray/editwin.go
 //
 // EDIT 控件的 Win32 原语。日志窗口要实现"垂直滚动条 + 跟随底部"，

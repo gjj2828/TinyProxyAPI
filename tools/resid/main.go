@@ -7,7 +7,7 @@
 // 用法：go run ./tools/resid path/to/prog.exe
 //
 // 保留在仓库里的理由：图标是构建产物，将来任何人重新生成 icon.ico /
-// rsrc.syso 后，都可以用同一套代码重新确认 ID，而不是再去翻 rsrc 源码
+// rsrc_windows_amd64.syso 后，都可以用同一套代码重新确认 ID，而不是再去翻 rsrc 源码
 // 或凭记忆。它是纯标准库的一次性诊断脚本，不进入主程序依赖链。
 package main
 

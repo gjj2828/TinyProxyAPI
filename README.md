@@ -32,8 +32,8 @@ TinyProxyAPI 的核心优势在于**透传**——除了必须替换的 Header �
 - **平台抽象** - 同一平台的多个模型共享 base_url 和 api_key
 - **模型别名** - 可为平台声明「客户端模型名 → 上游真实模型名」，转发前自动改写请求体的顶层 `model` 字段，客户端可见名不变
 - **平台限流** - 可选为平台配置 `rpm`（每分钟请求数）；超额的请求在代理内部排队，不会返回 429
-- **热重载** - 改完 `config.toml` 保存即生效（基于 fsnotify 跨平台监听）；Linux/Mac 也可发 SIGHUP 触发
-- **自动初始化** - 未检测到配置文件时自动生成默认 `config.toml`，并调起关联编辑器引导配置
+- **热重载** - 改完 `config.toml` 保存即生效（基于 fsnotify 跨平台监听）；Linux 也可发 SIGHUP 触发
+- **自动初始化** - 未检测到配置文件时自动生成默认 `config.toml`。Windows 打开编辑器，Linux 提示配置路径后退出
 - **系统托盘** - Windows 运行时隐藏控制台窗口，通过托盘图标管理程序（显示/隐藏日志窗口、打开配置文件、退出）
 - **日志窗口** - 可查看程序运行日志，支持启动时自动显示
 - **请求调试记录** - 托盘菜单可开启，把收到的客户端请求（请求头 + 原始请求体）追加写入独立文件，默认关闭且不记住状态
@@ -42,6 +42,8 @@ TinyProxyAPI 的核心优势在于**透传**——除了必须替换的 Header �
 
 ## 快速开始
 
+直接查看 [Linux 部署](#linux) 或 [Windows 运行说明](#windows)。
+
 ### 配置文件
 
 ```toml
@@ -49,7 +51,7 @@ TinyProxyAPI 的核心优势在于**透传**——除了必须替换的 Header �
 allowed_keys = ["your-client-key-here"]
 
 [server]
-addr = ":3178"
+addr = "127.0.0.1:3178"
 
 [default]
 platform = "openai"
@@ -208,6 +210,50 @@ keep_files = 3
 
 ### 运行
 
+#### Linux
+
+用 `uname -m` 查看架构，`x86_64` 选 `linux-amd64`，`aarch64` 选 `linux-arm64`。下载后解压并进入目录。二进制无需桌面环境或 Go，访问 HTTPS 上游需要系统 CA 证书。
+
+```bash
+# 仅从源码构建时执行（Go 1.26.5+）
+CGO_ENABLED=0 go build -trimpath -o TinyProxyAPI .
+```
+
+把 Windows 上的 `config.toml` 复制到当前目录。没有现成配置时，先运行一次 `./TinyProxyAPI`，程序会生成模板后退出。请替换示例中的 `allowed_keys` 和上游 `api_key`，配置模型后再启动。
+
+```bash
+chmod 600 config.toml
+./TinyProxyAPI -config ./config.toml
+```
+
+Linux 相对路径按当前工作目录解析。新模板只监听 `127.0.0.1:3178`。旧配置中的 `:3178` 会监听所有网卡，迁移前请检查。如需远程访问，请限制防火墙放行范围并使用 TLS。
+
+在另一个终端验证本地鉴权和模型列表，把示例密钥换成 `allowed_keys` 中的一项。这一步不会请求上游。
+
+```bash
+curl -fsS http://127.0.0.1:3178/v1/models -H 'Authorization: Bearer your-client-key'
+```
+
+Linux 日志输出到标准错误，按配置同时写入 `~/.tinyproxyapi/logs/tinyproxyapi.log`。托盘、自动打开编辑器和日志窗口仅在 Windows 提供。Linux 调试时可加 `-request-log`，本次进程会把含密钥的完整请求头和正文写入 `requests.log`，默认关闭。Ctrl+C 或 SIGTERM 会等待在途请求完成，最多等 30 秒。
+
+#### 可选的 systemd 用户服务
+
+先停止前台进程，使用运行服务的普通用户执行。升级时保留已有服务配置，更新程序后重启服务。
+
+```bash
+install -Dm755 TinyProxyAPI ~/.local/bin/TinyProxyAPI
+test -e ~/.config/tinyproxyapi/config.toml || install -Dm600 config.toml ~/.config/tinyproxyapi/config.toml
+install -Dm644 deploy/tinyproxyapi.service ~/.config/systemd/user/tinyproxyapi.service
+systemctl --user daemon-reload
+systemctl --user enable --now tinyproxyapi
+systemctl --user status tinyproxyapi
+journalctl --user -u tinyproxyapi -f
+```
+
+服务读取 `~/.config/tinyproxyapi/config.toml`，保存后自动重载，也可以执行 `systemctl --user reload tinyproxyapi`。用户服务默认登录时启动。若需开机启动且注销后保持运行，可在该用户下执行 `sudo loginctl enable-linger "$USER"`。
+
+#### Windows
+
 ```powershell
 # Windows 构建（隐藏控制台窗口）
 .\build.cmd
@@ -283,12 +329,12 @@ curl -X POST http://localhost:3178/v1/responses/input_tokens \
 
 ## 配置热重载
 
-**保存 `config.toml` 后自动生效**——程序通过 fsnotify 监听配置文件，跨平台都支持（Windows / macOS / Linux）。
+**保存 `config.toml` 后自动生效**——程序通过 fsnotify 监听配置文件，跨平台都支持（Windows / Linux）。
 
-如果想手动触发（仅 Linux/Mac）：
+Linux 上可将 `PID` 设为目标进程号后手动触发。修改监听地址需要重启。
 
 ```bash
-kill -HUP $(pidof TinyProxyAPI)
+kill -HUP "$PID"
 ```
 
 ## 系统托盘（Windows）
@@ -354,14 +400,14 @@ kill -HUP $(pidof TinyProxyAPI)
 
 ### 重新生成图标
 
-托盘图标由 `tools/genicon` 生成并嵌入 `rsrc.syso`，单文件分发即可，无需准备外部图标文件：
+托盘图标由 `tools/genicon` 生成并嵌入 `rsrc_windows_amd64.syso`，单文件分发即可，无需准备外部图标文件：
 
 ```bash
 go run ./tools/genicon
-rsrc -manifest TinyProxyAPI.exe.manifest -ico icon.ico -o rsrc.syso
+rsrc -manifest TinyProxyAPI.exe.manifest -ico icon.ico -o rsrc_windows_amd64.syso
 ```
 
-生成产物 `icon.ico` 与 `rsrc.syso` 需要一并提交。
+生成产物 `icon.ico` 与 `rsrc_windows_amd64.syso` 需要一并提交。
 
 > **注意**：`rsrc` 分配的 GROUP_ICON 资源 ID 取决于 ICO 内的图像条目数，不是固定值。改动 `tools/genicon/` 后如果条目数变化，必须更新 `tray/tray.go` 里的 `iconResourceID` 常量——构建 exe 后用 `go run ./tools/resid TinyProxyAPI.exe` 读出实际 ID 再核对。
 
@@ -369,7 +415,10 @@ rsrc -manifest TinyProxyAPI.exe.manifest -ico icon.ico -o rsrc.syso
 
 ```
 TinyProxyAPI/
-├── main.go            # 程序入口（托盘编排、状态管理、监听建立）
+├── main.go            # 共享代理、热重载和日志
+├── main_linux.go      # Linux 命令行入口与退出处理
+├── main_windows.go    # Windows 界面与托盘
+├── deploy/tinyproxyapi.service # systemd 用户服务
 ├── main_autostart.go  # 开机自启接线（托盘菜单 ↔ 注册表）
 ├── main_listen.go     # 监听端口建立（端口被占用时直接失败退出）
 ├── config/
@@ -398,7 +447,7 @@ TinyProxyAPI/
 ├── logfile/
 │   └── logfile.go     # 日志文件轮转写入
 ├── signal/
-│   ├── sighup.go      # SIGHUP 信号处理（Linux/Mac）
+│   ├── sighup.go      # SIGHUP 信号处理（Linux）
 │   └── watcher.go     # fsnotify 文件监听（跨平台）
 ├── autostart/
 │   └── autostart.go   # 开机自启（HKCU Run 键读写与命令行拼装）
@@ -412,8 +461,8 @@ TinyProxyAPI/
 │   └── resid/         # 从 exe 读出图标资源 ID
 ├── config.toml        # 配置文件（含密钥，不入库）
 ├── config.toml.example  # 配置模板
-├── icon.ico           # 图标资源，已嵌入 rsrc.syso
-├── rsrc.syso          # 内嵌资源（图标 + manifest），构建时自动链接
+├── icon.ico           # 图标资源，已嵌入 rsrc_windows_amd64.syso
+├── rsrc_windows_amd64.syso # 内嵌资源（图标 + manifest），构建时自动链接
 ├── build.cmd          # Windows 构建入口（推荐使用）
 ├── build.ps1          # Windows 构建脚本（由 build.cmd 调用）
 └── TinyProxyAPI.exe.manifest # 公共控件 manifest

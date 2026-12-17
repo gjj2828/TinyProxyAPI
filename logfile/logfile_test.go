@@ -267,9 +267,8 @@ func TestRotateFailureIsIdentifiable(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 占用 .1：Windows 上被打开的文件不允许改名，轮转必然失败。
-	lock, err := os.OpenFile(path+".1", os.O_CREATE|os.O_RDWR, 0644)
-	if err != nil {
+	// Linux 允许改名已打开的文件，用非空目录阻止轮转清理最老的备份。
+	if err := os.MkdirAll(filepath.Join(path+".2", "busy"), 0700); err != nil {
 		t.Fatal(err)
 	}
 
@@ -301,7 +300,9 @@ func TestRotateFailureIsIdentifiable(t *testing.T) {
 	}
 
 	// 写入器仍可用：占用解除后轮转与写入恢复正常。
-	lock.Close()
+	if err := os.Remove(filepath.Join(path+".2", "busy")); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := w.Write([]byte(strings.Repeat("c", 40))); err != nil {
 		t.Errorf("轮转失败后写入器应仍可用: %v", err)
 	}
@@ -323,9 +324,8 @@ func TestRotateFailureKeepsWriterUsable(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 占用 .1：Windows 上被打开的文件不允许改名，轮转必然失败。
-	lock, err := os.OpenFile(path+".1", os.O_CREATE|os.O_RDWR, 0644)
-	if err != nil {
+	// Linux 允许改名已打开的文件，用非空目录阻止轮转清理最老的备份。
+	if err := os.MkdirAll(filepath.Join(path+".2", "busy"), 0700); err != nil {
 		t.Fatal(err)
 	}
 
@@ -349,7 +349,9 @@ func TestRotateFailureKeepsWriterUsable(t *testing.T) {
 	}
 
 	// 占用解除后，轮转与写入应恢复正常。
-	lock.Close()
+	if err := os.Remove(filepath.Join(path+".2", "busy")); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := w.Write([]byte(strings.Repeat("c", 40))); err != nil {
 		t.Errorf("占用解除后写入应恢复正常: %v", err)
 	}

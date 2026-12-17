@@ -30,8 +30,8 @@ Different API proxy providers offer different model routing options at different
 - **Platform Abstraction** - Multiple models on the same platform share base_url and api_key
 - **Model Aliases** - Optionally declare a "client model name -> upstream real model name" table per platform; the top-level `model` field of the request body is rewritten before forwarding while the client-visible name stays unchanged
 - **Platform Rate Limit** - Optionally set `rpm` (requests per minute) per platform; excess requests queue inside the proxy instead of getting a 429
-- **Hot Reload** - Changes to `config.toml` take effect on save (via cross-platform fsnotify); Linux/Mac can also trigger with SIGHUP
-- **Auto-Initialization** - Automatically creates a default `config.toml` if missing and opens it in your editor
+- **Hot Reload** - Changes to `config.toml` take effect on save (via cross-platform fsnotify); Linux can also trigger with SIGHUP
+- **Auto-Initialization** - Automatically creates a default `config.toml` if missing. Windows opens an editor. Linux prints the path and exits
 - **System Tray** - On Windows, hides the console window and manages the program via tray icon (show/hide log window, open config file, exit)
 - **Log Window** - View program runtime logs, with optional auto-show on startup
 - **Request Debug Log** - Optionally enabled from the tray menu; appends every incoming client request (headers + raw body) to a separate file, off by default and never remembered across restarts
@@ -40,6 +40,8 @@ Different API proxy providers offer different model routing options at different
 
 ## Quick Start
 
+See [Linux setup](#linux) or [Windows setup](#windows).
+
 ### Configuration File
 
 ```toml
@@ -47,7 +49,7 @@ Different API proxy providers offer different model routing options at different
 allowed_keys = ["your-client-key-here"]
 
 [server]
-addr = ":3178"
+addr = "127.0.0.1:3178"
 
 [default]
 platform = "openai"
@@ -218,6 +220,50 @@ When you need to find out what a client actually sent, check the "Record request
 
 ### Running
 
+#### Linux
+
+Use the `linux-amd64` archive for `x86_64` or `linux-arm64` for `aarch64` (check with `uname -m`). Extract the archive and enter its directory. The binary needs no desktop or Go runtime. Install the system CA certificates for HTTPS upstreams.
+
+```bash
+# Only when building from source (Go 1.26.5+)
+CGO_ENABLED=0 go build -trimpath -o TinyProxyAPI .
+```
+
+Copy your existing Windows `config.toml` into the current directory. If the file is missing, run `./TinyProxyAPI` once to generate it and exit. Replace the sample `allowed_keys` and upstream `api_key` values and configure your models before starting.
+
+```bash
+chmod 600 config.toml
+./TinyProxyAPI -config ./config.toml
+```
+
+Relative paths use the current working directory on Linux. The new template listens on `127.0.0.1:3178`. An existing `:3178` listens on all interfaces. Check the address before migrating. For remote access, restrict traffic with a firewall and use TLS.
+
+Check the local model list in another terminal using a value from `allowed_keys`. This only tests local authentication and configuration.
+
+```bash
+curl -fsS http://127.0.0.1:3178/v1/models -H 'Authorization: Bearer your-client-key'
+```
+
+Linux logs to stderr and optionally to `~/.tinyproxyapi/logs/tinyproxyapi.log`. The tray, editor and log window are Windows features. The Linux flag `-request-log` enables unredacted headers and bodies in `requests.log` for this process. Leave it off unless debugging. Ctrl+C or SIGTERM allows up to 30 seconds for active requests to finish.
+
+#### Optional systemd user service
+
+Stop the foreground process first. Run these commands as the service user. For upgrades, keep any existing service configuration and restart the service after updating the binary.
+
+```bash
+install -Dm755 TinyProxyAPI ~/.local/bin/TinyProxyAPI
+test -e ~/.config/tinyproxyapi/config.toml || install -Dm600 config.toml ~/.config/tinyproxyapi/config.toml
+install -Dm644 deploy/tinyproxyapi.service ~/.config/systemd/user/tinyproxyapi.service
+systemctl --user daemon-reload
+systemctl --user enable --now tinyproxyapi
+systemctl --user status tinyproxyapi
+journalctl --user -u tinyproxyapi -f
+```
+
+Edit `~/.config/tinyproxyapi/config.toml` for the service. Save to reload or run `systemctl --user reload tinyproxyapi`. The unit starts at login. To start at boot and keep running after logout, an administrator can run `sudo loginctl enable-linger "$USER"` from the service account.
+
+#### Windows
+
 ```powershell
 # Windows build (hidden console window)
 .\build.cmd
@@ -296,12 +342,12 @@ curl -X POST http://localhost:3178/v1/responses/input_tokens \
 
 ## Configuration Hot Reload
 
-**Auto-applies on save** - The program monitors the config file via fsnotify, cross-platform (Windows / macOS / Linux).
+**Auto-applies on save** - The program monitors the config file via fsnotify, cross-platform (Windows / Linux).
 
-To trigger manually (Linux/Mac only):
+On Linux, set `PID` to the target process ID to reload manually. Restart to change the listening address.
 
 ```bash
-kill -HUP $(pidof TinyProxyAPI)
+kill -HUP "$PID"
 ```
 
 ## System Tray (Windows)
@@ -376,14 +422,14 @@ listening" running state.
 
 ### Regenerating the Icon
 
-The tray icon is generated by `tools/genicon` and embedded into `rsrc.syso`. Single-file distribution, no external icon files needed:
+The tray icon is generated by `tools/genicon` and embedded into `rsrc_windows_amd64.syso`. Single-file distribution, no external icon files needed:
 
 ```bash
 go run ./tools/genicon
-rsrc -manifest TinyProxyAPI.exe.manifest -ico icon.ico -o rsrc.syso
+rsrc -manifest TinyProxyAPI.exe.manifest -ico icon.ico -o rsrc_windows_amd64.syso
 ```
 
-Both `icon.ico` and `rsrc.syso` need to be committed.
+Both `icon.ico` and `rsrc_windows_amd64.syso` need to be committed.
 
 > **Note**: The GROUP_ICON resource ID assigned by `rsrc` depends on the number of image entries in the ICO file, not a fixed value. If you modify `tools/genicon/` and the entry count changes, you must update the `iconResourceID` constant in `tray/tray.go` — after building the exe, run `go run ./tools/resid TinyProxyAPI.exe` to read the actual ID and verify.
 
@@ -391,7 +437,10 @@ Both `icon.ico` and `rsrc.syso` need to be committed.
 
 ```
 TinyProxyAPI/
-├── main.go            # Program entry (tray orchestration, state management, listener setup)
+├── main.go            # Shared proxy, hot reload and logging
+├── main_linux.go      # Linux command line and shutdown
+├── main_windows.go    # Windows GUI and tray
+├── deploy/tinyproxyapi.service # systemd user service
 ├── main_autostart.go  # Start-on-boot wiring (tray menu ↔ registry)
 ├── main_listen.go     # Listening socket setup (fails fast when the port is taken)
 ├── config/
@@ -420,7 +469,7 @@ TinyProxyAPI/
 ├── logfile/
 │   └── logfile.go     # Rotating log file writer
 ├── signal/
-│   ├── sighup.go      # SIGHUP signal handling (Linux/Mac)
+│   ├── sighup.go      # SIGHUP signal handling (Linux)
 │   └── watcher.go     # fsnotify file watching (cross-platform)
 ├── autostart/
 │   └── autostart.go   # Start on boot (HKCU Run key read/write and command line)
@@ -434,8 +483,8 @@ TinyProxyAPI/
 │   └── resid/         # Read icon resource ID from exe
 ├── config.toml        # Config file (contains secrets, not committed)
 ├── config.toml.example  # Config template
-├── icon.ico           # Icon resource, embedded in rsrc.syso
-├── rsrc.syso          # Embedded resources (icon + manifest), linked at build time
+├── icon.ico           # Icon resource, embedded in rsrc_windows_amd64.syso
+├── rsrc_windows_amd64.syso # Embedded resources (icon + manifest), linked at build time
 ├── build.cmd          # Windows build entry point (recommended)
 ├── build.ps1          # Windows build script (invoked by build.cmd)
 └── TinyProxyAPI.exe.manifest # Common Controls manifest

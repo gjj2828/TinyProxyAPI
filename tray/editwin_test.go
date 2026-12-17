@@ -1,3 +1,5 @@
+//go:build windows
+
 // tray/editwin_test.go
 //
 // 本文件测试 EDIT 控件的 Win32 原语。测试一律使用**裸 Win32 EDIT 控件**

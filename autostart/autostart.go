@@ -1,3 +1,5 @@
+//go:build windows
+
 // Package autostart 管理「开机自启动」。
 //
 // 机制是 Windows 惯用的当前用户 Run 键：

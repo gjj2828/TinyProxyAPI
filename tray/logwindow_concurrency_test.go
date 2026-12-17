@@ -1,3 +1,5 @@
+//go:build windows
+
 // tray/logwindow_concurrency_test.go
 //
 // 本文件验证「日志窗口的状态变更全部收敛到 UI 线程」这条约定。

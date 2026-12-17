@@ -1,3 +1,5 @@
+//go:build windows
+
 // tray/logwindow_edge_test.go
 //
 // 本文件覆盖日志窗口的边界用例（评审要求补齐的 Review Focus 3）：

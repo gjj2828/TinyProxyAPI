@@ -1,3 +1,5 @@
+//go:build windows
+
 // tray/tray.go
 package tray
 
@@ -13,7 +15,7 @@ import (
 // tools/resid 解析其 PE 资源目录（.rsrc 节），在 RT_GROUP_ICON(=14) 下
 // 读到的 ID 即 2。同一份产物里 RT_MANIFEST=1，RT_ICON=3/4/5/6，
 // GROUP_ICON 的组目录（62 字节）恰好引用了这 4 个图像条目。
-// 重新生成 icon.ico / rsrc.syso 后可用 `go run ./tools/resid <exe>` 复核。
+// 重新生成 icon.ico / rsrc_windows_amd64.syso 后可用 `go run ./tools/resid <exe>` 复核。
 //
 // 为什么用 GROUP_ICON 的 ID 而不是某个 RT_ICON 的 ID：walk.NewIconFromResourceId
 // 走 newIconFromResource -> checkNewIcon -> handleForDPIWithError，最终调用
@@ -49,7 +51,7 @@ func loadAppIcon() *walk.Icon {
 }
 
 // Handlers 是托盘菜单各项的回调。tray 包只负责"显示菜单"和"报告菜单被点击"，
-// 一次点击意味着什么（读写状态、显示窗口、退出）由调用方在 main.go 里决定。
+// 一次点击意味着什么（读写状态、显示窗口、退出）由调用方在 main_windows.go 里决定。
 type Handlers struct {
 	OnOpenConfig    func()
 	OnToggleLog     func()

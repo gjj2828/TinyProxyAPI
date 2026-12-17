@@ -1,3 +1,5 @@
+//go:build windows
+
 // tray/logwindow_scroll_test.go
 //
 // 本文件测试日志窗口的"滚动条 + 跟随底部 + 截断"集成行为。

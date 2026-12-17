@@ -1,0 +1,16 @@
+[Unit]
+Description=TinyProxyAPI
+ConditionPathExists=%h/.config/tinyproxyapi/config.toml
+
+[Service]
+Type=exec
+ExecStart=%h/.local/bin/TinyProxyAPI -config %h/.config/tinyproxyapi/config.toml
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=40s
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

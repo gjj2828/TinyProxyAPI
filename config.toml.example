@@ -6,7 +6,8 @@
 allowed_keys = ["your-key-here"]
 
 [server]
-addr = ":3178"
+# 默认仅本机可访问。改为 ":3178" 将监听所有网卡。
+addr = "127.0.0.1:3178"
 
 # 模型未在 [models] / [models.<protocol>] 中命中时的兜底平台
 [default]

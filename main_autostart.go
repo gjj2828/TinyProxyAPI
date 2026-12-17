@@ -1,3 +1,5 @@
+//go:build windows
+
 // main_autostart.go
 // 开机自启的接线：参与规则、注册表后端、开关切换与启动时的自愈校正。
 //

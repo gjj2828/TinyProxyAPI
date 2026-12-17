@@ -6,7 +6,34 @@ on:
       - 'v*'
 
 jobs:
+  build-linux:
+    name: Build Linux packages
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.5'
+      - run: go test ./...
+      - name: Package Linux binaries
+        run: |
+          for arch in amd64 arm64; do
+            dir="TinyProxyAPI-${GITHUB_REF_NAME}-linux-${arch}"
+            mkdir -p "$dir/deploy"
+            CGO_ENABLED=0 GOARCH="$arch" go build -trimpath -ldflags="-s -w" -o "$dir/TinyProxyAPI" .
+            cp config.toml.example README.md README_EN.md LICENSE "$dir/"
+            cp deploy/tinyproxyapi.service "$dir/deploy/"
+            tar -czf "$dir.tar.gz" "$dir"
+            sha256sum "$dir.tar.gz" > "$dir.tar.gz.sha256"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-packages
+          path: TinyProxyAPI-*-linux-*.tar.gz*
+          if-no-files-found: error
+
   build-release:
+    needs: build-linux
     name: Build & Release
     runs-on: windows-latest
     permissions:
@@ -51,12 +78,18 @@ jobs:
           $Hash = (Get-FileHash -Path $ZipName -Algorithm SHA256).Hash.ToLower()
           "$Hash  $ZipName" | Out-File -FilePath "${ZipName}.sha256" -Encoding ascii
 
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-packages
+
       - name: Upload Release Assets
         uses: softprops/action-gh-release@v2
         with:
           files: |
             TinyProxyAPI-*-windows-amd64.zip
             TinyProxyAPI-*-windows-amd64.zip.sha256
+            TinyProxyAPI-*-linux-*.tar.gz
+            TinyProxyAPI-*-linux-*.tar.gz.sha256
           draft: false
           prerelease: false
           generate_release_notes: true
