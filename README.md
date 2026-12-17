@@ -369,24 +369,44 @@ rsrc -manifest TinyProxyAPI.exe.manifest -ico icon.ico -o rsrc.syso
 
 ```
 TinyProxyAPI/
-├── main.go            # 程序入口（托盘编排、状态管理）
+├── main.go            # 程序入口（托盘编排、状态管理、监听建立）
+├── main_autostart.go  # 开机自启接线（托盘菜单 ↔ 注册表）
+├── main_listen.go     # 监听端口建立（端口被占用时直接失败退出）
 ├── config/
 │   ├── loader.go      # 配置加载（只读，不写回 config.toml）
 │   └── template.go    # 默认配置模板与初始化创建
 ├── state/
 │   └── state.go       # 界面状态读写（state.json）
 ├── handler/
-│   └── proxy.go       # 请求处理
+│   ├── proxy.go       # 请求处理与转发
+│   ├── failurelog.go  # 失败请求日志（协议 / 模型 / 平台 / 状态码）
+│   ├── gemini_path.go # Gemini 端点解析（模型:操作）
+│   ├── gemini_auth.go # Gemini 鉴权识别（x-goog-api-key / key 查询参数）
+│   └── gemini_models.go # Gemini 模型列表（分页）
 ├── matcher/
 │   └── matcher.go     # 路由匹配
+├── routing/
+│   └── routing.go     # 多平台顺序轮询注册表（跨热重载保留轮询位置）
+├── modelalias/
+│   └── modelalias.go  # 请求体顶层 model 字段改写（模型别名）
+├── limiter/
+│   ├── limiter.go     # 平台级 RPM 限流（滚动窗口 + FIFO 排队）
+│   └── registry.go    # 限流器注册表（跨热重载复用同一份配额）
+├── requestlog/
+│   ├── requestlog.go  # 请求调试记录（写入 requests.log）
+│   └── middleware.go  # 请求记录中间件
 ├── logfile/
 │   └── logfile.go     # 日志文件轮转写入
 ├── signal/
 │   ├── sighup.go      # SIGHUP 信号处理（Linux/Mac）
 │   └── watcher.go     # fsnotify 文件监听（跨平台）
+├── autostart/
+│   └── autostart.go   # 开机自启（HKCU Run 键读写与命令行拼装）
 ├── tray/
 │   ├── tray.go        # 系统托盘管理
-│   └── logwindow.go   # 日志窗口
+│   ├── logwindow.go   # 日志窗口
+│   ├── logledger.go   # 日志窗口的行数计量与截断
+│   └── editwin.go     # 日志窗口的 Win32 编辑控件原语
 ├── tools/
 │   ├── genicon/       # 生成 icon.ico
 │   └── resid/         # 从 exe 读出图标资源 ID
@@ -394,16 +414,19 @@ TinyProxyAPI/
 ├── config.toml.example  # 配置模板
 ├── icon.ico           # 图标资源，已嵌入 rsrc.syso
 ├── rsrc.syso          # 内嵌资源（图标 + manifest），构建时自动链接
-├── build.ps1          # Windows 构建脚本
+├── build.cmd          # Windows 构建入口（推荐使用）
+├── build.ps1          # Windows 构建脚本（由 build.cmd 调用）
 └── TinyProxyAPI.exe.manifest # 公共控件 manifest
 ```
 
 ## 依赖
 
-- Go 1.21+
+- Go 1.26.5+
 - github.com/pelletier/go-toml/v2
 - github.com/fsnotify/fsnotify
 - github.com/lxn/walk（系统托盘）
+- github.com/lxn/win（Win32 控件原语）
+- golang.org/x/sys（系统调用）
 
 ## 开源协议
 

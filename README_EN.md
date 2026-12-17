@@ -203,7 +203,7 @@ keep_files = 3
 
 ### Request Debug Log (Record Requests to File)
 
-When you need to find out what a client actually sent, check the "记录请求到文件" item in the tray icon's right-click menu (it sits below "日志启动时显示" and above "退出").
+When you need to find out what a client actually sent, check the "Record requests to file" (记录请求到文件) item in the tray icon's right-click menu (it sits below "Show log on startup" (日志启动时显示) and above "Exit" (退出)).
 
 - **Off by default, and the state is not remembered**: the program always starts with recording off; the toggle lives in the process only — it is not written to `state.json`, and there is no matching `config.toml` option.
 - **Every incoming request is recorded**: **all** HTTP requests received by TinyProxyAPI are recorded — including `GET /v1/models`, unknown paths (404), authentication failures (401), malformed request bodies (400) and normal forwards; it makes no difference whether the request was forwarded successfully.
@@ -312,8 +312,8 @@ After startup, an icon appears in the system tray. Right-click menu provides:
 |-----------|----------|
 | Show Log | Check to show the log viewer window |
 | Show log on startup | Check to auto-show log window on next startup |
-| 记录请求到文件 | Check to append received client requests to `requests.log` (off by default, state not remembered) |
-| 开机自启动 | Check to start automatically after Windows sign-in (state lives in the Windows registry, off by default) |
+| Record requests to file (记录请求到文件) | Check to append received client requests to `requests.log` (off by default, state not remembered) |
+| Start on boot (开机自启动) | Check to start automatically after Windows sign-in (state lives in the Windows registry, off by default) |
 | Open Config File | Opens `config.toml` using the associated system editor (fallback to Notepad) |
 | Exit | Close the program |
 
@@ -343,7 +343,7 @@ The "Show log on startup" setting is **not managed by `config.toml`**, but contr
 
 ### Start on boot
 
-Checking 「开机自启动」 in the tray menu registers the program in the current
+Checking "Start on boot" (开机自启动) in the tray menu registers the program in the current
 user's Windows startup items, so it runs in the background automatically at the
 next Windows sign-in, without having to double-click the exe by hand.
 
@@ -391,24 +391,44 @@ Both `icon.ico` and `rsrc.syso` need to be committed.
 
 ```
 TinyProxyAPI/
-├── main.go            # Program entry (tray orchestration, state management)
+├── main.go            # Program entry (tray orchestration, state management, listener setup)
+├── main_autostart.go  # Start-on-boot wiring (tray menu ↔ registry)
+├── main_listen.go     # Listening socket setup (fails fast when the port is taken)
 ├── config/
 │   ├── loader.go      # Config loading (read-only, never writes back to config.toml)
 │   └── template.go    # Default config template and auto-initialization
 ├── state/
 │   └── state.go       # UI state read/write (state.json)
 ├── handler/
-│   └── proxy.go       # Request handling
+│   ├── proxy.go       # Request handling and forwarding
+│   ├── failurelog.go  # Failure logging (protocol / model / platform / status code)
+│   ├── gemini_path.go # Gemini endpoint parsing (model:action)
+│   ├── gemini_auth.go # Gemini credential detection (x-goog-api-key / key query parameter)
+│   └── gemini_models.go # Gemini model listing (paginated)
 ├── matcher/
 │   └── matcher.go     # Route matching
+├── routing/
+│   └── routing.go     # Multi-platform rotation registry (positions survive hot reload)
+├── modelalias/
+│   └── modelalias.go  # Top-level `model` field rewriting (model aliases)
+├── limiter/
+│   ├── limiter.go     # Platform-level RPM limit (rolling window + FIFO queue)
+│   └── registry.go    # Limiter registry (same quota reused across hot reloads)
+├── requestlog/
+│   ├── requestlog.go  # Request debug recording (writes requests.log)
+│   └── middleware.go  # Request recording middleware
 ├── logfile/
 │   └── logfile.go     # Rotating log file writer
 ├── signal/
 │   ├── sighup.go      # SIGHUP signal handling (Linux/Mac)
 │   └── watcher.go     # fsnotify file watching (cross-platform)
+├── autostart/
+│   └── autostart.go   # Start on boot (HKCU Run key read/write and command line)
 ├── tray/
 │   ├── tray.go        # System tray management
-│   └── logwindow.go   # Log window
+│   ├── logwindow.go   # Log window
+│   ├── logledger.go   # Line accounting and trimming for the log window
+│   └── editwin.go     # Win32 edit-control primitives for the log window
 ├── tools/
 │   ├── genicon/       # Generate icon.ico
 │   └── resid/         # Read icon resource ID from exe
@@ -416,16 +436,19 @@ TinyProxyAPI/
 ├── config.toml.example  # Config template
 ├── icon.ico           # Icon resource, embedded in rsrc.syso
 ├── rsrc.syso          # Embedded resources (icon + manifest), linked at build time
-├── build.ps1          # Windows build script
+├── build.cmd          # Windows build entry point (recommended)
+├── build.ps1          # Windows build script (invoked by build.cmd)
 └── TinyProxyAPI.exe.manifest # Common Controls manifest
 ```
 
 ## Dependencies
 
-- Go 1.21+
+- Go 1.26.5+
 - github.com/pelletier/go-toml/v2
 - github.com/fsnotify/fsnotify
 - github.com/lxn/walk (system tray)
+- github.com/lxn/win (Win32 control primitives)
+- golang.org/x/sys (system calls)
 
 ## License
 
